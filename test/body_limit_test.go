@@ -1,4 +1,4 @@
-package server
+package test
 
 import (
 	"net/http"
@@ -7,12 +7,13 @@ import (
 	"testing"
 
 	"agy-bridge/internal/config"
+	"agy-bridge/internal/server"
 )
 
 // A body over the cap must be refused before it is buffered, and the caller has
 // to learn why: 413 with the configured size, not a generic read failure.
 func TestOversizedBodyIsRefused(t *testing.T) {
-	s := New(config.Config{
+	s := server.New(config.Config{
 		UpstreamBase:    "http://127.0.0.1:1",
 		DefaultModel:    "test-model",
 		MaxRequestBytes: 1 << 10,

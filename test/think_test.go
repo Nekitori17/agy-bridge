@@ -1,8 +1,10 @@
-package translate
+package test
 
 import (
 	"strings"
 	"testing"
+
+	"agy-bridge/internal/translate"
 )
 
 // Tags are assembled at runtime so the literal sequences cannot be mangled by
@@ -22,7 +24,7 @@ func TestStripThink(t *testing.T) {
 		{"no tags here", "no tags here"},
 	}
 	for _, tc := range cases {
-		if got := StripThink(tc.in); got != tc.want {
+		if got := translate.StripThink(tc.in); got != tc.want {
 			t.Errorf("StripThink(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
@@ -33,7 +35,7 @@ func TestStripThink(t *testing.T) {
 func TestThinkFilterAcrossChunks(t *testing.T) {
 	lt := string(rune(60))
 	chunks := []string{"Hi " + lt + "th", "ink>the user said", " hi" + lt + "/thi", "nk> there"}
-	f := NewThinkFilter()
+	f := translate.NewThinkFilter()
 	var out, thoughts strings.Builder
 	for _, ch := range chunks {
 		v, th := f.Write(ch)
@@ -54,7 +56,7 @@ func TestThinkFilterAcrossChunks(t *testing.T) {
 
 func TestThinkFilterUnterminated(t *testing.T) {
 	o, _ := tags()
-	f := NewThinkFilter()
+	f := translate.NewThinkFilter()
 	v, th := f.Write("answer " + o + "still going")
 	v2, th2 := f.Flush()
 	visible := v + v2

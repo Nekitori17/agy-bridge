@@ -1,10 +1,38 @@
-package server
+package test
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"agy-bridge/internal/config"
+	"agy-bridge/internal/server"
 )
+
+func fetchCatalogThroughServer(t *testing.T, cfg config.Config, upstreamPayload string) []byte {
+	t.Helper()
+	fakeGoogle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(upstreamPayload))
+	}))
+	defer fakeGoogle.Close()
+
+	cfg.PassthroughBase = fakeGoogle.URL
+	if cfg.MaxRequestBytes == 0 {
+		cfg.MaxRequestBytes = 1 << 20
+	}
+	s := server.New(cfg)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1internal:fetchAvailableModels", strings.NewReader("{}"))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (%s)", rec.Code, rec.Body.String())
+	}
+	return rec.Body.Bytes()
+}
 
 func TestRelabelCatalog(t *testing.T) {
 	src := `{"models":{
@@ -12,14 +40,11 @@ func TestRelabelCatalog(t *testing.T) {
 	  "chat_20706":{"maxTokens":16384}
 	},"defaultAgentModelId":"gemini-3.8-flash-high"}`
 
-	resolve := func(id string) string {
-		if id == "gemini-3.8-flash-high" {
-			return "deepseek-v4-flash"
-		}
-		return id
-	}
-
-	out := rewriteCatalog([]byte(src), resolve, "{name} · {model}", nil)
+	out := fetchCatalogThroughServer(t, config.Config{
+		ModelMap:             map[string]string{"gemini-3.8-flash-high": "deepseek-v4-flash"},
+		CatalogLabels:        true,
+		CatalogLabelTemplate: "{name} · {model}",
+	}, src)
 
 	var doc struct {
 		Models map[string]struct {
@@ -42,21 +67,29 @@ func TestRelabelCatalog(t *testing.T) {
 		t.Fatal("enum placeholder was changed")
 	}
 	if doc.Default != "gemini-3.8-flash-high" {
-		t.Fatal("unsrelated fields were altered")
+		t.Fatal("unrelated fields were altered")
 	}
 }
 
 func TestRelabelCatalogLeavesUnknownPayloadsAlone(t *testing.T) {
-	src := []byte(`{"something":"else"}`)
-	out := rewriteCatalog(src, func(string) string { return "x" }, "{name} · {model}", nil)
-	if string(out) != string(src) {
+	src := `{"something":"else"}`
+	out := fetchCatalogThroughServer(t, config.Config{
+		DefaultModel:         "x",
+		CatalogLabels:        true,
+		CatalogLabelTemplate: "{name} · {model}",
+	}, src)
+	if string(out) != src {
 		t.Fatalf("payload should be untouched, got %s", out)
 	}
 }
 
 func TestRelabelCatalogInvalidJSON(t *testing.T) {
-	src := []byte(`not json at all`)
-	out := rewriteCatalog(src, func(string) string { return "x" }, "{name} · {model}", nil)
+	src := `not json at all`
+	out := fetchCatalogThroughServer(t, config.Config{
+		DefaultModel:         "x",
+		CatalogLabels:        true,
+		CatalogLabelTemplate: "{name} · {model}",
+	}, src)
 	if !strings.Contains(string(out), "not json") {
 		t.Fatalf("invalid body must pass through, got %s", out)
 	}
@@ -68,12 +101,16 @@ func TestRewriteCatalogAddsExtras(t *testing.T) {
 	  "gemini-2.5-pro":{"displayName":"Gemini 2.5 Pro","supportsThinking":true,"model":"MODEL_PLACEHOLDER_M2"}
 	},"agentModelSorts":[{"displayName":"Recommended","groups":[{"modelIds":["gemini-3.8-flash-high"]}]}]}`
 
-	extras := ParseExtras("gemini-3.1-pro-preview|Gemini 3.1 Pro, gemini-3.1-pro-preview|Duplicate")
+	rawExtra := "gemini-3.1-pro-preview|Gemini 3.1 Pro, gemini-3.1-pro-preview|Duplicate"
+	extras := server.ParseExtras(rawExtra)
 	if len(extras) != 2 {
 		t.Fatalf("ParseExtras returned %d entries", len(extras))
 	}
 
-	out := rewriteCatalog([]byte(src), func(id string) string { return "deepseek-v4-flash" }, "", extras)
+	out := fetchCatalogThroughServer(t, config.Config{
+		DefaultModel: "deepseek-v4-flash",
+		CatalogExtra: rawExtra,
+	}, src)
 
 	var doc struct {
 		Models map[string]map[string]any `json:"models"`

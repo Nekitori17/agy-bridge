@@ -1,6 +1,7 @@
 package translate
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -146,10 +147,10 @@ func BuildRequest(g Request, model string, stream bool, maxOutput int) ([]byte, 
 			tl.Function.Name = fd.Name
 			tl.Function.Description = fd.Description
 			switch {
-			case len(fd.ParametersJSONSchema) > 0:
-				tl.Function.Parameters = fd.ParametersJSONSchema
-			case len(fd.Parameters) > 0:
-				tl.Function.Parameters = fd.Parameters
+			case len(nonNullRaw(fd.ParametersJSONSchema)) > 0:
+				tl.Function.Parameters = NormalizeSchema(fd.ParametersJSONSchema)
+			case len(nonNullRaw(fd.Parameters)) > 0:
+				tl.Function.Parameters = NormalizeSchema(fd.Parameters)
 			default:
 				tl.Function.Parameters = json.RawMessage(`{"type":"object","properties":{}}`)
 			}
@@ -186,4 +187,12 @@ func BuildRequest(g Request, model string, stream bool, maxOutput int) ([]byte, 
 	}
 
 	return json.Marshal(body)
+}
+
+func nonNullRaw(b json.RawMessage) json.RawMessage {
+	b = bytes.TrimSpace(b)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return nil
+	}
+	return b
 }

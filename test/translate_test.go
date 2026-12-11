@@ -1,31 +1,33 @@
-package translate
+package test
 
 import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"agy-bridge/internal/translate"
 )
 
 // Antigravity sends tool results under role "model" instead of "user".
 // Getting this wrong silently turns every tool result into an empty assistant
 // message and the agent loop dies, so it is the single most important test here.
 func TestBuildRequestToolResultUnderModelRole(t *testing.T) {
-	req := Request{
-		Contents: []Content{
-			{Role: "user", Parts: []Part{{Text: "list files"}}},
-			{Role: "model", Parts: []Part{{FunctionCall: &FunctionCall{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ls"}`)}}}},
-			{Role: "model", Parts: []Part{{FunctionResp: &FunctionResp{Name: "run_command", Response: json.RawMessage(`{"output":"a.txt"}`)}}}},
+	req := translate.Request{
+		Contents: []translate.Content{
+			{Role: "user", Parts: []translate.Part{{Text: "list files"}}},
+			{Role: "model", Parts: []translate.Part{{FunctionCall: &translate.FunctionCall{Name: "run_command", Args: json.RawMessage(`{"CommandLine":"ls"}`)}}}},
+			{Role: "model", Parts: []translate.Part{{FunctionResp: &translate.FunctionResp{Name: "run_command", Response: json.RawMessage(`{"output":"a.txt"}`)}}}},
 		},
 	}
 
-	out, err := BuildRequest(req, "upstream-model", true, 1024)
+	out, err := translate.BuildRequest(req, "upstream-model", true, 1024)
 	if err != nil {
 		t.Fatalf("BuildRequest: %v", err)
 	}
 	var body struct {
-		Model    string          `json:"model"`
-		Messages []OpenAIMessage `json:"messages"`
-		Stream   bool            `json:"stream"`
+		Model    string                    `json:"model"`
+		Messages []translate.OpenAIMessage `json:"messages"`
+		Stream   bool                      `json:"stream"`
 	}
 	if err := json.Unmarshal(out, &body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
@@ -59,20 +61,20 @@ func TestBuildRequestToolResultUnderModelRole(t *testing.T) {
 }
 
 func TestBuildRequestMapsToolsAndClampsTokens(t *testing.T) {
-	req := Request{
-		Contents: []Content{{Role: "user", Parts: []Part{{Text: "hi"}}}},
-		Tools: []Tool{{FunctionDeclarations: []FunctionDecl{{
+	req := translate.Request{
+		Contents: []translate.Content{{Role: "user", Parts: []translate.Part{{Text: "hi"}}}},
+		Tools: []translate.Tool{{FunctionDeclarations: []translate.FunctionDecl{{
 			Name:                 "write_file",
 			Description:          "Write a file",
 			ParametersJSONSchema: json.RawMessage(`{"type":"object","properties":{"Path":{"type":"string"}},"required":["Path"]}`),
 		}}}},
-		GenerationConfig: &GenerationConfig{MaxOutputTokens: 65535},
+		GenerationConfig: &translate.GenerationConfig{MaxOutputTokens: 65535},
 	}
 
-	out, _ := BuildRequest(req, "m", false, 32000)
+	out, _ := translate.BuildRequest(req, "m", false, 32000)
 	var body struct {
-		MaxTokens int       `json:"max_tokens"`
-		Tools     []OAITool `json:"tools"`
+		MaxTokens int                 `json:"max_tokens"`
+		Tools     []translate.OAITool `json:"tools"`
 	}
 	if err := json.Unmarshal(out, &body); err != nil {
 		t.Fatalf("unmarshal: %v", err)
@@ -94,7 +96,7 @@ func TestDecodeNonStream(t *testing.T) {
 	         "finish_reason":"tool_calls"}],
 	         "usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
 
-	gr, err := DecodeNonStream(strings.NewReader(src), "gemini-3-pro-preview", false)
+	gr, err := translate.DecodeNonStream(strings.NewReader(src), "gemini-3-pro-preview", false)
 	if err != nil {
 		t.Fatalf("DecodeNonStream: %v", err)
 	}
@@ -131,14 +133,14 @@ func TestPumpStreamAccumulatesToolCalls(t *testing.T) {
 		`data: [DONE]`,
 	}, "\n")
 
-	acc := NewAccum()
+	acc := translate.NewAccum()
 	var emitted strings.Builder
-	emit := func(parts []Part, finish string, usage *Usage) {
+	emit := func(parts []translate.Part, finish string, usage *translate.Usage) {
 		for _, p := range parts {
 			emitted.WriteString(p.Text)
 		}
 	}
-	if err := PumpStream(strings.NewReader(src), acc, emit); err != nil {
+	if err := translate.PumpStream(strings.NewReader(src), acc, emit); err != nil {
 		t.Fatalf("PumpStream: %v", err)
 	}
 	if acc.Text.String() != "Let me check. " {
@@ -159,7 +161,7 @@ func TestPumpStreamAccumulatesToolCalls(t *testing.T) {
 func TestMapFinish(t *testing.T) {
 	cases := map[string]string{"length": "MAX_TOKENS", "content_filter": "SAFETY", "stop": "STOP", "": "STOP"}
 	for in, want := range cases {
-		if got := MapFinish(in); got != want {
+		if got := translate.MapFinish(in); got != want {
 			t.Errorf("MapFinish(%q) = %q, want %q", in, got, want)
 		}
 	}
@@ -168,11 +170,11 @@ func TestMapFinish(t *testing.T) {
 func TestOrEmptyJSON(t *testing.T) {
 	cases := map[string]string{"": "{}", "   ": "{}", `{"a":1}`: `{"a":1}`}
 	for in, want := range cases {
-		if got := OrEmptyJSON(in); got != want {
+		if got := translate.OrEmptyJSON(in); got != want {
 			t.Errorf("OrEmptyJSON(%q) = %q, want %q", in, got, want)
 		}
 	}
-	if got := OrEmptyJSON("not json"); !strings.Contains(got, "raw") {
+	if got := translate.OrEmptyJSON("not json"); !strings.Contains(got, "raw") {
 		t.Errorf("invalid JSON should be wrapped, got %q", got)
 	}
 }

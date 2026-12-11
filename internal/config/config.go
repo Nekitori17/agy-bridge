@@ -59,7 +59,7 @@ type Config struct {
 // Load reads the environment into a Config.
 func Load() Config {
 	return Config{
-		Listen:          envStr("LISTEN", "127.0.0.1:8198"),
+		Listen:          envStr("LISTEN", "127.0.0.1:911"),
 		UpstreamBase:    strings.TrimRight(envStr("UPSTREAM_BASE", "https://api.openai.com/v1"), "/"),
 		UpstreamKey:     envStr("UPSTREAM_KEY", ""),
 		CloudServerKey:  envStr("CLOUD_SERVER_KEY", ""),
