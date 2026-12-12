@@ -1,4 +1,4 @@
-package translate
+package gemini
 
 import "strings"
 
@@ -7,8 +7,7 @@ const (
 	thinkClose = "<" + "/" + "think" + ">"
 )
 
-// StripThink removes think blocks from a complete string. Kept for callers that
-// only want the visible answer.
+// StripThink removes think blocks from a complete string.
 func StripThink(s string) string {
 	visible, _ := SplitThink(s)
 	return visible
@@ -36,7 +35,7 @@ func SplitThink(s string) (visible, thought string) {
 }
 
 // ThinkFilter splits a streamed content feed into visible text and thinking
-// text, where a tag can be split across chunks.
+// text, buffering partial tags across chunks.
 type ThinkFilter struct {
 	inThink bool
 	buf     string
@@ -45,8 +44,7 @@ type ThinkFilter struct {
 // NewThinkFilter returns an empty filter.
 func NewThinkFilter() *ThinkFilter { return &ThinkFilter{} }
 
-// Write consumes one delta and returns text that may be emitted, split into the
-// visible answer and the thinking block.
+// Write consumes one delta and returns text safe to emit as visible and thought.
 func (f *ThinkFilter) Write(chunk string) (visible, thought string) {
 	if chunk == "" {
 		return "", ""
@@ -84,7 +82,7 @@ func (f *ThinkFilter) Write(chunk string) (visible, thought string) {
 	}
 }
 
-// Flush returns any buffered text once the stream has ended.
+// Flush returns any remaining buffered text once the stream ends.
 func (f *ThinkFilter) Flush() (visible, thought string) {
 	rest := f.buf
 	f.buf = ""
@@ -94,8 +92,29 @@ func (f *ThinkFilter) Flush() (visible, thought string) {
 	return rest, ""
 }
 
-// partialSuffix returns the length of the longest suffix of s that is a proper
-// prefix of tag, so a tag split across chunks is not emitted as text.
+// SplitInlineParts splits inline <think> tags out of non-thought text parts.
+func SplitInlineParts(tf *ThinkFilter, parts []Part, dropThoughts bool) []Part {
+	out := make([]Part, 0, len(parts))
+	for _, p := range parts {
+		if p.Text != "" && !p.Thought {
+			visible, thought := tf.Write(p.Text)
+			if thought != "" && !dropThoughts {
+				out = append(out, Part{Text: thought, Thought: true})
+			}
+			if visible != "" {
+				p.Text = visible
+				out = append(out, p)
+			}
+			continue
+		}
+		if p.Thought && dropThoughts {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 func partialSuffix(s, tag string) int {
 	max := len(tag) - 1
 	if len(s) < max {

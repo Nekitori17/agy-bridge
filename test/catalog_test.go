@@ -7,7 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"agy-bridge/internal/catalog"
 	"agy-bridge/internal/config"
+	"agy-bridge/internal/gemini"
 	"agy-bridge/internal/server"
 )
 
@@ -102,7 +104,7 @@ func TestRewriteCatalogAddsExtras(t *testing.T) {
 	},"agentModelSorts":[{"displayName":"Recommended","groups":[{"modelIds":["gemini-3.8-flash-high"]}]}]}`
 
 	rawExtra := "gemini-3.1-pro-preview|Gemini 3.1 Pro, gemini-3.1-pro-preview|Duplicate"
-	extras := server.ParseExtras(rawExtra)
+	extras := catalog.ParseExtras(rawExtra)
 	if len(extras) != 2 {
 		t.Fatalf("ParseExtras returned %d entries", len(extras))
 	}
@@ -145,6 +147,28 @@ func TestRewriteCatalogAddsExtras(t *testing.T) {
 	}
 	if len(ids) != len(unique(ids)) {
 		t.Fatalf("duplicate model IDs in picker group: %v", ids)
+	}
+}
+
+func TestFormatDisplayNameCapitalizedCase(t *testing.T) {
+	cases := map[string]string{
+		"big-pickle":                        "Big Pickle",
+		"BIG_PICKLE":                        "Big Pickle",
+		"big_pickle":                        "Big Pickle",
+		"bigPickle":                         "Big Pickle",
+		"BigPickle":                         "Big Pickle",
+		"XMLParser":                         "Xml Parser",
+		"mimo-v2.6-flash-free":              "Mimo V2.6 Flash Free",
+		"meta/muse-ember-1.1:free":          "Meta Muse Ember 1.1 Free",
+		"nvidia/nemotron-3.5-super-vl:free": "Nvidia Nemotron 3.5 Super Vl Free",
+		"myMixed_camelCase-Model:V2.1":      "My Mixed Camel Case Model V2.1",
+		"claude.sonnet_v2":                  "Claude Sonnet V2",
+		"Gemini 3.1 Pro (preview)":          "Gemini 3.1 Pro (Preview)",
+	}
+	for in, want := range cases {
+		if got := gemini.FormatDisplayName(in); got != want {
+			t.Errorf("FormatDisplayName(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
 

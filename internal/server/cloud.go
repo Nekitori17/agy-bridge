@@ -6,41 +6,76 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
-	"time"
 
-	"agy-bridge/internal/translate"
+	"agy-bridge/internal/catalog"
+	"agy-bridge/internal/gemini"
 )
 
-// handleCloud serves the Cloud Code ("v1internal:*") surface used by the
-// Antigravity IDE and its hub.
-//
-// Generation is translated to the OpenAI upstream. Everything else (auth
-// onboarding, model catalog, quota) is forwarded verbatim to Google, because the
-// IDE keeps its own sign-in and native model picker.
 func (s *Server) handleCloud(w http.ResponseWriter, r *http.Request, method string, raw []byte) {
 	switch method {
 	case "generateContent", "streamGenerateContent":
 		s.handleCloudGenerate(w, r, method, raw)
+	case "countTokens":
+		s.handleCloudCountTokens(w, r, raw)
+	case "embedContent", "batchEmbedContents":
+		s.handleCloudEmbed(w, r, method, raw)
 	default:
 		s.forwardToGoogle(w, r, raw)
 	}
 }
 
+func (s *Server) cloudUpstreamKey(r *http.Request) string {
+	if s.Cfg.CloudServerKey != "" {
+		return s.Cfg.CloudServerKey
+	}
+	if s.Cfg.UpstreamKey != "" {
+		return s.Cfg.UpstreamKey
+	}
+	return callerKey(r)
+}
+
+func (s *Server) handleCloudCountTokens(w http.ResponseWriter, r *http.Request, raw []byte) {
+	var ce gemini.CloudEnvelope
+	_ = json.Unmarshal(raw, &ce)
+	if ce.Model != "" && s.Cfg.IsNative(ce.Model) {
+		s.seen.record(ce.Model, "google-native", "v1internal")
+		s.forwardToGoogle(w, r, raw)
+		return
+	}
+	if ce.Model != "" {
+		s.seen.record(ce.Model, s.resolveEffectiveModel(r.Context(), s.cloudUpstreamKey(r), ce.Model), "v1internal")
+	}
+	writeJSON(w, map[string]any{"totalTokens": gemini.EstimateTokens(raw)})
+}
+
+func (s *Server) handleCloudEmbed(w http.ResponseWriter, r *http.Request, method string, raw []byte) {
+	var ce gemini.CloudEnvelope
+	if err := json.Unmarshal(raw, &ce); err == nil && len(ce.Request) > 0 {
+		if ce.Model != "" && s.Cfg.IsNative(ce.Model) {
+			s.seen.record(ce.Model, "google-native", "v1internal")
+			s.forwardToGoogle(w, r, raw)
+			return
+		}
+		s.handleEmbed(w, r, s.cloudUpstreamKey(r), ce.Model, method, ce.Request)
+		return
+	}
+	s.handleEmbed(w, r, s.cloudUpstreamKey(r), "", method, raw)
+}
+
 func (s *Server) handleCloudGenerate(w http.ResponseWriter, r *http.Request, method string, raw []byte) {
-	var ce translate.CloudEnvelope
+	var ce gemini.CloudEnvelope
 	if err := json.Unmarshal(raw, &ce); err != nil || len(ce.Request) == 0 {
-		msg := "bad cloud envelope"
+		msg := "bad cloud envelope: missing request"
 		if err != nil {
-			msg += ": " + err.Error()
-		} else {
-			msg += ": missing request"
+			msg = "bad cloud envelope: " + err.Error()
 		}
 		writeError(w, http.StatusBadRequest, msg, "INVALID_ARGUMENT")
 		return
 	}
 
-	var g translate.Request
+	var g gemini.Request
 	if err := json.Unmarshal(ce.Request, &g); err != nil {
 		writeError(w, http.StatusBadRequest, "bad request body: "+err.Error(), "INVALID_ARGUMENT")
 		return
@@ -53,156 +88,27 @@ func (s *Server) handleCloudGenerate(w http.ResponseWriter, r *http.Request, met
 		return
 	}
 
-	model := s.Cfg.ResolveModel(ce.Model)
-	s.seen.record(ce.Model, model, "v1internal")
-	g.Effort = translate.EffortFromModel(ce.Model)
-	stream := method == "streamGenerateContent"
-
-	// The IDE sends a Google OAuth bearer, which is not a usable upstream key,
-	// so this route falls back to a server-side key.
-	key := s.Cfg.CloudServerKey
-	if key == "" {
-		key = s.Cfg.UpstreamKey
-	}
-	if key == "" {
-		key = callerKey(r)
-	}
+	key := s.cloudUpstreamKey(r)
 	if key == "" {
 		writeError(w, http.StatusUnauthorized, "no upstream API key", "UNAUTHENTICATED")
 		return
 	}
 
-	payload, err := translate.BuildRequest(g, model, stream, s.Cfg.MaxOutputTokens)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "translate: "+err.Error(), "INVALID_ARGUMENT")
-		return
+	model := s.resolveEffectiveModel(r.Context(), key, ce.Model)
+	s.seen.record(ce.Model, model, "v1internal")
+	g.Effort = gemini.ResolveEffort(ce.Model, g.GenerationConfig)
+	stream := method == "streamGenerateContent"
+	wrap := func(gr gemini.Response) any {
+		return gemini.CloudEnvelopeResponse{Response: gr, TraceID: ce.RequestID}
 	}
-	if s.Cfg.Debug {
-		dumpCloud(ce, raw, payload)
-	}
-
-	logf("[cloud] %s model=%s -> upstream (stream=%v)", ce.Model, model, stream)
-
-	start := time.Now()
-	resp, err := s.post(r.Context(), key, payload, stream)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "upstream: "+err.Error(), "UNAVAILABLE")
-		return
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusBadRequest {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		if bytes.Contains(b, []byte("reasoning_effort")) {
-			resp.Body.Close()
-			retry, rerr := s.retryWithoutEffort(r.Context(), key, payload, stream)
-			if rerr != nil {
-				writeError(w, http.StatusBadGateway, "upstream: "+rerr.Error(), "UNAVAILABLE")
-				return
-			}
-			resp = retry
-			logf("[cloud] upstream rejected reasoning_effort; retried without it")
-		} else {
-			resp.Body.Close()
-			writeError(w, http.StatusBadRequest, string(b), "INVALID_ARGUMENT")
-			return
-		}
-	}
-
-	if resp.StatusCode >= 400 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		logf("[cloud] upstream %d: %s", resp.StatusCode, truncate(string(b), 400))
-		writeError(w, resp.StatusCode, string(b), "INVALID_ARGUMENT")
-		return
-	}
-
-	wrap := func(gr translate.Response) any {
-		return translate.CloudEnvelopeResponse{Response: gr, TraceID: ce.RequestID}
-	}
-
-	if !stream {
-		gr, err := translate.DecodeNonStream(resp.Body, ce.Model, s.Cfg.DropThoughts)
-		if err != nil {
-			writeError(w, http.StatusBadGateway, "decode upstream: "+err.Error(), "UNAVAILABLE")
-			return
-		}
-		logf("[cloud] %s model=%s nonstream %dms", ce.Model, model, time.Since(start).Milliseconds())
-		writeJSON(w, wrap(gr))
-		return
-	}
-
-	flusher, _ := w.(http.Flusher)
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.WriteHeader(http.StatusOK)
-
-	acc := translate.NewAccum()
-	acc.DropThoughts = s.Cfg.DropThoughts
-	tf := translate.NewThinkFilter()
-	var firstAt time.Time
-	emit := func(parts []translate.Part, finish string, usage *translate.Usage) {
-		if firstAt.IsZero() && len(parts) > 0 {
-			firstAt = time.Now()
-		}
-		frame, ok := sseFrame(splitInlineThink(tf, parts), finish, usage, ce.Model, wrap)
-		if !ok {
-			return
-		}
-		w.Write(frame)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-	if err := translate.PumpStream(resp.Body, acc, emit); err != nil {
-		logf("[cloud] stream error: %v", err)
-	}
-	if visible, thought := tf.Flush(); visible != "" || thought != "" {
-		var tail []translate.Part
-		if thought != "" {
-			tail = append(tail, translate.Part{Text: thought, Thought: true})
-		}
-		if visible != "" {
-			tail = append(tail, translate.Part{Text: visible})
-		}
-		if frame, ok := sseFrame(tail, "", nil, ce.Model, wrap); ok {
-			w.Write(frame)
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-	}
-
-	if toolParts := acc.ToolParts(); len(toolParts) > 0 {
-		if frame, ok := sseFrame(toolParts, "STOP", nil, ce.Model, wrap); ok {
-			w.Write(frame)
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-	} else if frame, ok := sseFrame(nil, translate.MapFinish(acc.Finish), acc.Usage, ce.Model, wrap); ok {
-		w.Write(frame)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-
-	ttft := int64(-1)
-	if !firstAt.IsZero() {
-		ttft = firstAt.Sub(start).Milliseconds()
-	}
-	logf("[cloud] %s model=%s stream %dms ttft=%dms text=%d tools=%d cached=%d",
-		ce.Model, model, time.Since(start).Milliseconds(), ttft,
-		acc.Text.Len(), len(acc.ToolOrder), cachedCount(acc))
+	s.serveGeneration(w, r, key, ce.Model, g, stream, raw, &ce, wrap)
 }
 
-// forwardToGoogle proxies non-generation Cloud Code RPCs to Google with the
-// caller's own bearer token.
 func (s *Server) forwardToGoogle(w http.ResponseWriter, r *http.Request, raw []byte) {
 	target := s.Cfg.PassthroughBase + r.URL.Path
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
-
 	method := r.Method
 	if method == "" {
 		method = http.MethodPost
@@ -233,34 +139,84 @@ func (s *Server) forwardToGoogle(w http.ResponseWriter, r *http.Request, raw []b
 	defer resp.Body.Close()
 
 	for k, vs := range resp.Header {
-		if equalFold(k, "Content-Length") || equalFold(k, "Transfer-Encoding") {
+		if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Keep-Alive") {
 			continue
 		}
 		for _, v := range vs {
 			w.Header().Add(k, v)
 		}
 	}
-	body, _ := io.ReadAll(resp.Body)
 	if s.Cfg.CaptureCatalog && len(raw) > 0 && len(raw) < 262144 {
 		name := strings.NewReplacer("/", "_", ":", "_").Replace(r.URL.Path)
-		os.WriteFile("/tmp/agy-bridge-pt"+name+".json", raw, 0o600)
+		_ = os.WriteFile(filepath.Join(os.TempDir(), "agy-bridge-pt"+name+".json"), raw, 0o600)
 	}
-	if strings.Contains(r.URL.Path, "fetchAvailableModels") {
-		if s.Cfg.CaptureCatalog {
-			os.WriteFile("/tmp/agy-bridge-catalog.json", body, 0o644)
-			logf("[catalog] captured %d bytes -> /tmp/agy-bridge-catalog.json", len(body))
-		}
-		tpl := s.Cfg.CatalogLabelTemplate
-		extras := ParseExtras(s.Cfg.CatalogExtra)
-		if tpl != "" || len(extras) > 0 {
-			label := func(id string) string {
-				if s.Cfg.IsNative(id) {
-					return "" // served by Google: keep the original name
+
+	isCatalog := strings.Contains(r.URL.Path, "fetchAvailableModels")
+	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+
+	if isSSE && !isCatalog {
+		w.WriteHeader(resp.StatusCode)
+		flusher, _ := w.(http.Flusher)
+		buf := make([]byte, 32*1024)
+		var total int64
+		for {
+			n, rerr := resp.Body.Read(buf)
+			if n > 0 {
+				total += int64(n)
+				_, _ = w.Write(buf[:n])
+				if flusher != nil {
+					flusher.Flush()
 				}
-				return s.Cfg.ResolveModel(id)
 			}
-			body = rewriteCatalog(body, label, tpl, extras)
+			if rerr != nil {
+				break
+			}
 		}
+		logf("[passthrough] %s -> %d (stream %d bytes)", r.URL.Path, resp.StatusCode, total)
+		return
+	}
+
+	if !isCatalog {
+		w.WriteHeader(resp.StatusCode)
+		total, _ := io.Copy(w, resp.Body)
+		logf("[passthrough] %s -> %d (%d bytes)", r.URL.Path, resp.StatusCode, total)
+		return
+	}
+
+	body, _ := io.ReadAll(resp.Body)
+	if s.Cfg.CaptureCatalog {
+		catPath := filepath.Join(os.TempDir(), "agy-bridge-catalog.json")
+		_ = os.WriteFile(catPath, body, 0o644)
+		logf("[catalog] captured %d bytes -> %s", len(body), catPath)
+	}
+	tpl := s.Cfg.CatalogLabelTemplate
+	extras := catalog.ParseExtras(s.Cfg.CatalogExtra)
+	if s.Cfg.CatalogSyncUpstream && s.Cfg.UpstreamBase != "" {
+		key := s.Cfg.CloudServerKey
+		if key == "" {
+			key = s.Cfg.UpstreamKey
+		}
+		if upstream, uerr := s.fetchUpstreamModels(r.Context(), key); uerr == nil {
+			for _, m := range upstream {
+				if m.ID != "" {
+					extras = append(extras, catalog.ExtraModel{
+						ID:              m.ID,
+						DisplayName:     m.ID,
+						ContextLength:   m.ContextLength,
+						MaxOutputTokens: m.MaxOutputTokens,
+					})
+				}
+			}
+		}
+	}
+	if tpl != "" || len(extras) > 0 {
+		label := func(id string) string {
+			if s.Cfg.IsNative(id) {
+				return ""
+			}
+			return s.Cfg.ResolveModel(id)
+		}
+		body = catalog.Rewrite(body, label, tpl, extras)
 	}
 	logf("[passthrough] %s -> %d (%d bytes)", r.URL.Path, resp.StatusCode, len(body))
 	w.WriteHeader(resp.StatusCode)

@@ -9,8 +9,9 @@ import (
 	"testing"
 
 	"agy-bridge/internal/config"
+	"agy-bridge/internal/gemini"
+	"agy-bridge/internal/openai"
 	"agy-bridge/internal/server"
-	"agy-bridge/internal/translate"
 )
 
 func TestNormalizeSchemaProtoEnumsAndNestedTypes(t *testing.T) {
@@ -40,16 +41,16 @@ func TestNormalizeSchemaProtoEnumsAndNestedTypes(t *testing.T) {
 		"required": ["Path"]
 	}`)
 
-	req := translate.Request{
-		Contents: []translate.Content{{Role: "user", Parts: []translate.Part{{Text: "read"}}}},
-		Tools: []translate.Tool{{FunctionDeclarations: []translate.FunctionDecl{{
+	req := gemini.Request{
+		Contents: []gemini.Content{{Role: "user", Parts: []gemini.Part{{Text: "read"}}}},
+		Tools: []gemini.Tool{{FunctionDeclarations: []gemini.FunctionDecl{{
 			Name:        "read_file",
 			Description: "Read a file",
 			Parameters:  raw,
 		}}}},
 	}
 
-	out, err := translate.BuildRequest(req, "meta-llama/llama-4", false, 1024)
+	out, err := openai.BuildChatRequest(req, "meta-llama/llama-4", false, 1024)
 	if err != nil {
 		t.Fatalf("BuildRequest: %v", err)
 	}
@@ -123,16 +124,16 @@ func TestNormalizeSchemaProtoEnumsAndNestedTypes(t *testing.T) {
 }
 
 func TestBuildRequestNullParametersJSONSchemaFallsBackToParameters(t *testing.T) {
-	req := translate.Request{
-		Contents: []translate.Content{{Role: "user", Parts: []translate.Part{{Text: "hi"}}}},
-		Tools: []translate.Tool{{FunctionDeclarations: []translate.FunctionDecl{{
+	req := gemini.Request{
+		Contents: []gemini.Content{{Role: "user", Parts: []gemini.Part{{Text: "hi"}}}},
+		Tools: []gemini.Tool{{FunctionDeclarations: []gemini.FunctionDecl{{
 			Name:                 "ping",
 			ParametersJSONSchema: json.RawMessage(`null`),
 			Parameters:           json.RawMessage(`{"type":6,"properties":{"count":{"type":3}}}`),
 		}}}},
 	}
 
-	out, err := translate.BuildRequest(req, "m", false, 512)
+	out, err := openai.BuildChatRequest(req, "m", false, 512)
 	if err != nil {
 		t.Fatalf("BuildRequest: %v", err)
 	}

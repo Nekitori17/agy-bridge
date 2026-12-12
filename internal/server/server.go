@@ -1,42 +1,102 @@
-// Package server exposes the HTTP surface that Antigravity talks to.
+// Package server exposes the Gemini and Cloud Code HTTP surface.
 package server
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"agy-bridge/internal/config"
+	"agy-bridge/internal/gemini"
 )
 
-// Server holds shared state for every handler.
-type Server struct {
-	Cfg    config.Config
-	Client *http.Client
-	seen   *registry
+type modelsCache struct {
+	mu      sync.Mutex
+	key     string
+	expires time.Time
+	models  []gemini.UpstreamModelMeta
 }
 
-// New builds a Server. The HTTP client has no overall timeout because a single
-// agent turn can legitimately run for minutes, but every phase that must finish
-// before the first byte does have one, so a stalled upstream cannot pin a
-// request forever.
+type modelHit struct {
+	Requested string    `json:"requested"`
+	Mapped    string    `json:"mapped"`
+	Route     string    `json:"route"`
+	Count     int       `json:"count"`
+	LastSeen  time.Time `json:"last_seen"`
+}
+
+type registry struct {
+	mu   sync.Mutex
+	hits map[string]*modelHit
+}
+
+func (r *registry) record(requested, mapped, route string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h, ok := r.hits[requested]
+	if !ok {
+		h = &modelHit{Requested: requested, Mapped: mapped, Route: route}
+		r.hits[requested] = h
+	}
+	h.Count++
+	h.LastSeen = time.Now()
+	h.Mapped = mapped
+}
+
+func (r *registry) snapshot() []modelHit {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]modelHit, 0, len(r.hits))
+	for _, h := range r.hits {
+		out = append(out, *h)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Route != out[j].Route {
+			return out[i].Route < out[j].Route
+		}
+		return out[i].Requested < out[j].Requested
+	})
+	return out
+}
+
+// Server holds shared state for every HTTP handler.
+type Server struct {
+	Cfg         config.Config
+	Client      *http.Client
+	seen        *registry
+	modelsCache modelsCache
+}
+
+// New builds a Server with bounded connection/header timeouts and no global
+// request timeout so multi-minute streaming turns can complete.
 func New(cfg config.Config) *Server {
+	cfg.UpstreamBase = strings.TrimRight(cfg.UpstreamBase, "/")
+	cfg.PassthroughBase = strings.TrimRight(cfg.PassthroughBase, "/")
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		// A connection that never completes its handshake or never answers
-		// is the failure that leaves an agent turn hanging with no output.
+		Proxy:                 http.ProxyFromEnvironment,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 60 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 		IdleConnTimeout:       90 * time.Second,
 		ForceAttemptHTTP2:     true,
 	}
-	return &Server{Cfg: cfg, Client: &http.Client{Transport: transport}, seen: newRegistry()}
+	return &Server{
+		Cfg:    cfg,
+		Client: &http.Client{Transport: transport},
+		seen:   &registry{hits: map[string]*modelHit{}},
+	}
 }
 
-// Handler returns the root mux.
+// Handler returns the root HTTP mux.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", s.handleHealth)
@@ -46,8 +106,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]any{
+	writeJSON(w, map[string]any{
 		"ok":            true,
 		"upstream":      s.Cfg.UpstreamBase,
 		"default_model": s.Cfg.DefaultModel,
@@ -55,13 +114,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleSeen(w http.ResponseWriter, r *http.Request) {
+	seen := s.seen.snapshot()
+	ids := make([]string, 0, len(seen))
+	for _, h := range seen {
+		ids = append(ids, h.Requested)
+	}
+	writeJSON(w, map[string]any{
+		"count":  len(seen),
+		"models": ids,
+		"detail": seen,
+	})
+}
+
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
-	s.limitBody(w, r)
+	r.Body = http.MaxBytesReader(w, r.Body, s.Cfg.MaxRequestBytes)
 	path := r.URL.Path
 
-	// Cloud Code RPCs that use a slash instead of a colon, e.g.
-	// GET /v1internal/cascadeNuxes. These are account/UI calls: forward them.
-	if i := strings.Index(path, "/v1internal/"); i >= 0 {
+	if strings.Contains(path, "/v1internal/") {
 		raw, ok := s.readBody(w, r)
 		if !ok {
 			return
@@ -70,7 +140,6 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Cloud Code API, used by the Antigravity IDE and its hub.
 	if i := strings.Index(path, "v1internal:"); i >= 0 {
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "POST required", "INVALID_ARGUMENT")
@@ -85,15 +154,28 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasSuffix(path, "/models") || strings.HasSuffix(path, "/models/") {
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"models": []any{}})
+		s.handleListModels(w, r)
 		return
 	}
 
 	s.handleGemini(w, r)
 }
 
-// writeError emits a Gemini-shaped error envelope.
+func (s *Server) readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	raw, err := io.ReadAll(r.Body)
+	if err == nil {
+		return raw, true
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("request body is larger than %d MiB", s.Cfg.MaxRequestBytes>>20), "INVALID_ARGUMENT")
+		return nil, false
+	}
+	writeError(w, http.StatusBadRequest, "read body: "+err.Error(), "INVALID_ARGUMENT")
+	return nil, false
+}
+
 func writeError(w http.ResponseWriter, code int, msg, status string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
@@ -102,13 +184,11 @@ func writeError(w http.ResponseWriter, code int, msg, status string) {
 	})
 }
 
-// writeJSON emits a 200 JSON body.
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(v)
 }
 
-// callerKey extracts the upstream credential presented by the caller.
 func callerKey(r *http.Request) string {
 	if k := r.Header.Get("X-Goog-Api-Key"); k != "" {
 		return k
@@ -133,4 +213,19 @@ func logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
-var _ = time.Now
+func dumpDebug(ce *gemini.CloudEnvelope, raw, payload []byte) {
+	dir := os.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "agy-bridge-last-req.json"), payload, 0o644)
+	if ce != nil {
+		_ = os.WriteFile(filepath.Join(dir, "agy-bridge-last-cloud.json"), raw, 0o644)
+		if len(ce.Request) > 0 {
+			_ = os.WriteFile(filepath.Join(dir, "agy-bridge-last-cloud-inner.json"), ce.Request, 0o644)
+		}
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, "agy-bridge-last-gemini.json"), raw, 0o644)
+}
+
+func dumpDebugResponse(raw []byte) {
+	_ = os.WriteFile(filepath.Join(os.TempDir(), "agy-bridge-last-resp.txt"), raw, 0o644)
+}
