@@ -26,8 +26,8 @@ type effortVariant struct {
 }
 
 var effortVariants = []effortVariant{
-	{suffix: "high", label: "High", displayName: "High", level: 3},
 	{suffix: "xhigh", label: "XHigh", displayName: "Extra High", level: 100},
+	{suffix: "high", label: "High", displayName: "High", level: 3},
 	{suffix: "medium", label: "Medium", displayName: "Medium", level: 2},
 	{suffix: "low", label: "Low", displayName: "Low", level: 1},
 }
