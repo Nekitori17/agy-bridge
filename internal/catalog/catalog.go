@@ -182,6 +182,18 @@ func appendExtras(models map[string]map[string]any, extras []ExtraModel, grouped
 	}
 
 	nextEnum := 100001
+	for _, m := range models {
+		switch v := m["model"].(type) {
+		case float64:
+			if int(v) >= nextEnum {
+				nextEnum = int(v) + 1
+			}
+		case int:
+			if v >= nextEnum {
+				nextEnum = v + 1
+			}
+		}
+	}
 	allocEnum := func() int {
 		id := nextEnum
 		nextEnum++
@@ -278,15 +290,16 @@ func addToPickerGroups(raw json.RawMessage, ids []string) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
 	}
-	var sorts []struct {
-		DisplayName string            `json:"displayName"`
-		Groups      []json.RawMessage `json:"groups"`
+	var sorts []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &sorts); err != nil || len(sorts) == 0 {
+		return raw
 	}
-	if err := json.Unmarshal(raw, &sorts); err != nil || len(sorts) == 0 || len(sorts[0].Groups) == 0 {
+	var groups []json.RawMessage
+	if err := json.Unmarshal(sorts[0]["groups"], &groups); err != nil || len(groups) == 0 {
 		return raw
 	}
 	var group map[string]json.RawMessage
-	if err := json.Unmarshal(sorts[0].Groups[0], &group); err != nil {
+	if err := json.Unmarshal(groups[0], &group); err != nil {
 		return raw
 	}
 	var modelIDs []string
@@ -312,7 +325,12 @@ func addToPickerGroups(raw json.RawMessage, ids []string) json.RawMessage {
 	if err != nil {
 		return raw
 	}
-	sorts[0].Groups[0] = encodedGroup
+	groups[0] = encodedGroup
+	encodedGroups, err := json.Marshal(groups)
+	if err != nil {
+		return raw
+	}
+	sorts[0]["groups"] = encodedGroups
 	out, err := json.Marshal(sorts)
 	if err != nil {
 		return raw

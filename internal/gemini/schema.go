@@ -95,8 +95,15 @@ func normalizeSchemaNode(m map[string]any) {
 	if nullable, ok := m["nullable"].(bool); ok {
 		delete(m, "nullable")
 		if nullable {
-			if t, ok := m["type"].(string); ok && t != "" && t != "null" {
-				m["type"] = []any{t, "null"}
+			switch t := m["type"].(type) {
+			case string:
+				if t != "" && t != "null" {
+					m["type"] = []any{t, "null"}
+				}
+			case []any:
+				if !hasJSONType(t, "null") {
+					m["type"] = append(t, "null")
+				}
 			}
 		}
 	}

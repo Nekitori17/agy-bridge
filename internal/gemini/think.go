@@ -87,6 +87,7 @@ func (f *ThinkFilter) Flush() (visible, thought string) {
 	rest := f.buf
 	f.buf = ""
 	if f.inThink {
+		f.inThink = false
 		return "", rest
 	}
 	return rest, ""

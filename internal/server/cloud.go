@@ -21,6 +21,10 @@ func (s *Server) handleCloud(w http.ResponseWriter, r *http.Request, method stri
 		s.handleCloudCountTokens(w, r, raw)
 	case "embedContent", "batchEmbedContents":
 		s.handleCloudEmbed(w, r, method, raw)
+	case "batchGenerateContent", "asyncBatchEmbedContent":
+		s.handleCloudBatch(w, r, method, raw)
+	case "predict", "predictLongRunning", "generateAnswer":
+		s.handleCloudExtraModelMethod(w, r, method, raw)
 	default:
 		s.forwardToGoogle(w, r, raw)
 	}
@@ -58,10 +62,63 @@ func (s *Server) handleCloudEmbed(w http.ResponseWriter, r *http.Request, method
 			s.forwardToGoogle(w, r, raw)
 			return
 		}
-		s.handleEmbed(w, r, s.cloudUpstreamKey(r), ce.Model, method, ce.Request)
+		key := s.cloudUpstreamKey(r)
+		if ce.Model != "" {
+			s.seen.record(ce.Model, s.resolveEffectiveModel(r.Context(), key, ce.Model), "v1internal")
+		}
+		s.handleEmbed(w, r, key, ce.Model, method, ce.Request)
 		return
 	}
 	s.handleEmbed(w, r, s.cloudUpstreamKey(r), "", method, raw)
+}
+
+func (s *Server) handleCloudBatch(w http.ResponseWriter, r *http.Request, method string, raw []byte) {
+	var ce gemini.CloudEnvelope
+	if err := json.Unmarshal(raw, &ce); err == nil && len(ce.Request) > 0 {
+		if ce.Model != "" && s.Cfg.IsNative(ce.Model) {
+			s.seen.record(ce.Model, "google-native", "v1internal")
+			s.forwardToGoogle(w, r, raw)
+			return
+		}
+		key := s.cloudUpstreamKey(r)
+		if key == "" {
+			writeError(w, http.StatusUnauthorized, "no upstream API key", "UNAUTHENTICATED")
+			return
+		}
+		if ce.Model != "" {
+			s.seen.record(ce.Model, s.resolveEffectiveModel(r.Context(), key, ce.Model), "v1internal")
+		}
+		s.handleCreateBatch(w, r, key, ce.Model, method, ce.Request, &ce)
+		return
+	}
+	s.handleCreateBatch(w, r, s.cloudUpstreamKey(r), "", method, raw, nil)
+}
+
+func (s *Server) handleCloudExtraModelMethod(w http.ResponseWriter, r *http.Request, method string, raw []byte) {
+	var ce gemini.CloudEnvelope
+	if err := json.Unmarshal(raw, &ce); err != nil || len(ce.Request) == 0 {
+		s.forwardToGoogle(w, r, raw)
+		return
+	}
+	if ce.Model != "" && s.Cfg.IsNative(ce.Model) {
+		s.seen.record(ce.Model, "google-native", "v1internal")
+		s.forwardToGoogle(w, r, raw)
+		return
+	}
+	key := s.cloudUpstreamKey(r)
+	if key == "" {
+		writeError(w, http.StatusUnauthorized, "no upstream API key", "UNAUTHENTICATED")
+		return
+	}
+	if ce.Model != "" {
+		s.seen.record(ce.Model, s.resolveEffectiveModel(r.Context(), key, ce.Model), "v1internal")
+	}
+	switch method {
+	case "predict", "predictLongRunning":
+		s.handlePredict(w, r, key, ce.Model, method == "predictLongRunning", ce.Request)
+	case "generateAnswer":
+		s.handleGenerateAnswer(w, r, key, ce.Model, ce.Request)
+	}
 }
 
 func (s *Server) handleCloudGenerate(w http.ResponseWriter, r *http.Request, method string, raw []byte) {
@@ -122,12 +179,12 @@ func (s *Server) forwardToGoogle(w http.ResponseWriter, r *http.Request, raw []b
 		writeError(w, http.StatusInternalServerError, err.Error(), "INTERNAL")
 		return
 	}
-	for _, h := range []string{"Authorization", "Content-Type", "X-Goog-Api-Client", "User-Agent", "X-Goog-User-Project"} {
+	for _, h := range []string{"Authorization", "Content-Type", "Accept", "X-Goog-Api-Key", "X-Goog-Api-Client", "User-Agent", "X-Goog-User-Project"} {
 		if v := r.Header.Get(h); v != "" {
 			req.Header.Set(h, v)
 		}
 	}
-	if req.Header.Get("Content-Type") == "" {
+	if len(raw) > 0 && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
@@ -139,7 +196,7 @@ func (s *Server) forwardToGoogle(w http.ResponseWriter, r *http.Request, raw []b
 	defer resp.Body.Close()
 
 	for k, vs := range resp.Header {
-		if strings.EqualFold(k, "Content-Length") || strings.EqualFold(k, "Transfer-Encoding") || strings.EqualFold(k, "Connection") || strings.EqualFold(k, "Keep-Alive") {
+		if isHopByHopHeader(k) || strings.EqualFold(k, "Content-Length") {
 			continue
 		}
 		for _, v := range vs {
@@ -147,11 +204,11 @@ func (s *Server) forwardToGoogle(w http.ResponseWriter, r *http.Request, raw []b
 		}
 	}
 	if s.Cfg.CaptureCatalog && len(raw) > 0 && len(raw) < 262144 {
-		name := strings.NewReplacer("/", "_", ":", "_").Replace(r.URL.Path)
+		name := strings.NewReplacer("/", "_", ":", "_", "\\", "_").Replace(r.URL.Path)
 		_ = os.WriteFile(filepath.Join(os.TempDir(), "agy-bridge-pt"+name+".json"), raw, 0o600)
 	}
 
-	isCatalog := strings.Contains(r.URL.Path, "fetchAvailableModels")
+	isCatalog := resp.StatusCode == http.StatusOK && strings.Contains(r.URL.Path, "fetchAvailableModels")
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 
 	if isSSE && !isCatalog {
@@ -221,4 +278,13 @@ func (s *Server) forwardToGoogle(w http.ResponseWriter, r *http.Request, raw []b
 	logf("[passthrough] %s -> %d (%d bytes)", r.URL.Path, resp.StatusCode, len(body))
 	w.WriteHeader(resp.StatusCode)
 	w.Write(body)
+}
+
+func isHopByHopHeader(k string) bool {
+	switch strings.ToLower(k) {
+	case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade":
+		return true
+	default:
+		return false
+	}
 }

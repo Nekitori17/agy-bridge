@@ -121,19 +121,27 @@ agy
 
 ## Endpoints
 
+All public Gemini REST paths support `/v1`, `/v1beta`, and `/v1alpha` prefixes.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/v1beta/models` | List available upstream/mapped/extra models in Gemini format. |
-| `GET` | `/v1beta/models/{model}` | Inspect a single model descriptor. |
-| `POST` | `/v1beta/models/{model}:generateContent` | Gemini non-streaming generation. |
-| `POST` | `/v1beta/models/{model}:streamGenerateContent?alt=sse` | Gemini SSE streaming generation. |
-| `POST` | `/v1beta/models/{model}:countTokens` | Local token count estimate (avoids base64 inflation). |
-| `POST` | `/v1beta/models/{model}:embedContent` | Single embedding via OpenAI `/embeddings`. |
-| `POST` | `/v1beta/models/{model}:batchEmbedContents` | Batch embeddings via OpenAI `/embeddings`. |
-| `POST` | `/v1internal:generateContent` | Cloud Code generation. |
-| `POST` | `/v1internal:streamGenerateContent` | Cloud Code SSE streaming generation. |
-| `POST` | `/v1internal:countTokens` | Local token estimate (or Google passthrough for `NATIVE_MODELS`). |
-| `POST` | `/v1internal:embedContent` / `:batchEmbedContents` | Cloud Code embeddings. |
+| `GET` | `/{ver}/models`, `/{ver}/models/{model}` | List or inspect models via OpenAI `/models`. |
+| `POST` | `/{ver}/models/{model}:generateContent` | Non-streaming generation via `/chat/completions`, `/responses`, `/completions`, or `/audio/speech` (TTS). |
+| `POST` | `/{ver}/models/{model}:streamGenerateContent` | Streaming generation (SSE with `?alt=sse` or `Accept: text/event-stream`, JSON array otherwise). |
+| `POST` | `/{ver}/models/{model}:countTokens` | Local token count estimate (expands `cachedContent`, avoids base64 inflation). |
+| `POST` | `/{ver}/models/{model}:embedContent`, `:batchEmbedContents` | Single and batch embeddings via OpenAI `/embeddings`. |
+| `POST` | `/{ver}/models/{model}:batchGenerateContent`, `:asyncBatchEmbedContent` | Async batches via OpenAI `/batches` (with local async runner fallback). |
+| `POST` | `/{ver}/models/{model}:predict`, `:predictLongRunning` | Image generation via OpenAI `/images/generations` (sync or LRO). |
+| `POST` | `/{ver}/models/{model}:generateAnswer` | Grounded QA over `inlinePassages` or `corpora` semantic retrieval. |
+| `POST` | `/{ver}/models/{model}:generateText`, `:generateMessage`, `:embedText`, `:batchEmbedText`, `:countTextTokens`, `:countMessageTokens` | Legacy PaLM-compatible actions mapped to OpenAI `/chat/completions` & `/embeddings`. |
+| `GET/POST/DELETE` | `/upload/{ver}/files`, `/{ver}/files`, `/{ver}/files/{id}`, `/download/{ver}/files/{id}:download`, `/{ver}/files:register` | Resumable, multipart, and raw file uploads via OpenAI `/files` (with local fallback). |
+| `GET/POST/PATCH/DELETE` | `/{ver}/cachedContents`, `/{ver}/cachedContents/{id}` | Context cache store expanded into generation & token-count requests. |
+| `GET/POST/DELETE` | `/{ver}/batches`, `/{ver}/batches/{id}`, `:cancel`, `/{ver}/operations/...` | Batch jobs and Long-Running Operations management. |
+| `GET/POST/PATCH/DELETE` | `/{ver}/tunedModels`, `/{ver}/tunedModels/{id}`, `/{ver}/tunedModels/{id}:{action}` | Fine-tuning jobs via OpenAI `/fine_tuning/jobs` and inference on tuned models. |
+| `GET/POST/PATCH/DELETE` | `/{ver}/corpora`, `.../documents`, `.../chunks`, `:batchCreate`, `:query` | Semantic retrieval corpora/documents/chunks backed by OpenAI `/embeddings`. |
+| `GET/POST/DELETE` | `/{ver}/interactions`, `/{ver}/interactions/{id}` | Interactions API mapped to OpenAI `/responses` (with `/chat/completions` fallback). |
+| `ANY` | `/{ver}/openai/*` | Direct OpenAI-compatible subpath proxy with model mapping & key injection. |
+| `POST` | `/v1internal:generateContent`, `:streamGenerateContent`, `:countTokens`, `:embedContent`, `:batchEmbedContents`, `:batchGenerateContent`, `:asyncBatchEmbedContent`, `:predict`, `:predictLongRunning`, `:generateAnswer` | Cloud Code generation, embeddings, batches, predict, and grounded QA. |
 | `POST` / `GET` | `/v1internal:*` / `/v1internal/*` | Forwarded to Google (`fetchAvailableModels` optionally rewritten). |
 | `GET` | `/health` | Effective configuration summary. |
 | `GET` | `/seen` | Observed model IDs and their resolved targets. |

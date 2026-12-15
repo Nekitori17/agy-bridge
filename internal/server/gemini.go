@@ -16,7 +16,15 @@ func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown path "+path, "NOT_FOUND")
 		return
 	}
-	rest := path[i+len("/models/"):]
+	rest := strings.TrimSuffix(path[i+len("/models/"):], "/")
+	if idx := strings.Index(rest, "/operations/"); idx >= 0 {
+		s.handleOperations(w, r, rest[idx+1:])
+		return
+	}
+	if strings.HasSuffix(rest, "/operations") {
+		s.handleOperations(w, r, "operations")
+		return
+	}
 	modelPart, action, hasAction := splitModelAction(rest, r.Method)
 	modelPart = strings.TrimSuffix(modelPart, "/")
 	if !hasAction {
@@ -41,14 +49,63 @@ func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
+		raw = s.expandCountTokensRaw(raw)
 		writeJSON(w, map[string]any{"totalTokens": gemini.EstimateTokens(raw)})
 		return
 	case "embedContent", "batchEmbedContents":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required", "INVALID_ARGUMENT")
+			return
+		}
 		raw, ok := s.readBody(w, r)
 		if !ok {
 			return
 		}
 		s.handleEmbed(w, r, key, modelPart, action, raw)
+		return
+	case "batchGenerateContent", "asyncBatchEmbedContent":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required", "INVALID_ARGUMENT")
+			return
+		}
+		raw, ok := s.readBody(w, r)
+		if !ok {
+			return
+		}
+		s.handleCreateBatch(w, r, key, modelPart, action, raw, nil)
+		return
+	case "predict", "predictLongRunning":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required", "INVALID_ARGUMENT")
+			return
+		}
+		raw, ok := s.readBody(w, r)
+		if !ok {
+			return
+		}
+		s.handlePredict(w, r, key, modelPart, action == "predictLongRunning", raw)
+		return
+	case "generateAnswer":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required", "INVALID_ARGUMENT")
+			return
+		}
+		raw, ok := s.readBody(w, r)
+		if !ok {
+			return
+		}
+		s.handleGenerateAnswer(w, r, key, modelPart, raw)
+		return
+	case "generateText", "generateMessage", "embedText", "batchEmbedText", "countTextTokens", "countMessageTokens":
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "POST required", "INVALID_ARGUMENT")
+			return
+		}
+		raw, ok := s.readBody(w, r)
+		if !ok {
+			return
+		}
+		s.handleLegacyModelAction(w, r, key, modelPart, action, raw)
 		return
 	case "generateContent", "streamGenerateContent":
 	default:
@@ -81,7 +138,7 @@ func (s *Server) handleGemini(w http.ResponseWriter, r *http.Request) {
 	s.serveGeneration(w, r, key, modelPart, g, stream, raw, nil, nil)
 }
 
-func sseFrame(parts []gemini.Part, finish string, usage *gemini.Usage, modelVersion string, wrap func(gemini.Response) any) ([]byte, bool) {
+func jsonFrame(parts []gemini.Part, finish string, usage *gemini.Usage, modelVersion string, wrap func(gemini.Response) any) ([]byte, bool) {
 	if len(parts) == 0 && finish == "" && usage == nil {
 		return nil, false
 	}
@@ -98,13 +155,20 @@ func sseFrame(parts []gemini.Part, finish string, usage *gemini.Usage, modelVers
 		Candidates:    []gemini.Candidate{c},
 		UsageMetadata: usage,
 	}
-
 	var body any = gr
 	if wrap != nil {
 		body = wrap(gr)
 	}
 	b, err := json.Marshal(body)
 	if err != nil {
+		return nil, false
+	}
+	return b, true
+}
+
+func sseFrame(parts []gemini.Part, finish string, usage *gemini.Usage, modelVersion string, wrap func(gemini.Response) any) ([]byte, bool) {
+	b, ok := jsonFrame(parts, finish, usage, modelVersion, wrap)
+	if !ok {
 		return nil, false
 	}
 	var buf bytes.Buffer
@@ -135,7 +199,9 @@ func splitModelAction(rest, method string) (modelPart, action string, hasAction 
 		return rest[:idx], act, true
 	}
 	switch act {
-	case "generateContent", "streamGenerateContent", "countTokens", "embedContent", "batchEmbedContents":
+	case "generateContent", "streamGenerateContent", "countTokens", "embedContent", "batchEmbedContents",
+		"batchGenerateContent", "asyncBatchEmbedContent", "predict", "predictLongRunning", "generateAnswer",
+		"generateText", "generateMessage", "embedText", "batchEmbedText", "countTextTokens", "countMessageTokens":
 		return rest[:idx], act, true
 	default:
 		return rest, "", false
