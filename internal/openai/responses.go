@@ -64,21 +64,17 @@ func BuildResponsesRequest(g gemini.Request, model string, stream bool, maxOutpu
 					}
 				}
 			case p.InlineData != nil:
-				if part, note := ResolveInlineDataPart(p.InlineData, false); part != nil {
-					contentParts = append(contentParts, part)
+				if imgURL, note := ResolveInlineData(p.InlineData); imgURL != "" {
+					contentParts = append(contentParts, makeImagePart(imgURL, false))
 				} else {
 					AppendNote(&text, note)
 				}
 			case p.FileData != nil:
-				if part, note := ResolveFileDataPart(p.FileData, false); part != nil {
-					contentParts = append(contentParts, part)
+				if imgURL, note := ResolveFileData(p.FileData); imgURL != "" {
+					contentParts = append(contentParts, makeImagePart(imgURL, false))
 				} else {
 					AppendNote(&text, note)
 				}
-			case p.ExecutableCode != nil:
-				AppendNote(&text, fmt.Sprintf("[executable code (%s):\n%s]", p.ExecutableCode.Language, p.ExecutableCode.Code))
-			case p.CodeExecutionResult != nil:
-				AppendNote(&text, fmt.Sprintf("[code execution result (%s):\n%s]", p.CodeExecutionResult.Outcome, p.CodeExecutionResult.Output))
 			case p.Text != "" && !p.Thought:
 				text.WriteString(p.Text)
 			}
@@ -146,7 +142,7 @@ func BuildResponsesRequest(g gemini.Request, model string, stream bool, maxOutpu
 	flushMissingTools()
 
 	sys := SystemText(g)
-	if len(input) == 0 {
+	if len(input) == 0 && sys == "" {
 		input = append(input, map[string]any{"type": "message", "role": "user", "content": " "})
 	}
 
@@ -159,9 +155,8 @@ func BuildResponsesRequest(g gemini.Request, model string, stream bool, maxOutpu
 		body["instructions"] = sys
 	}
 
-	var tools []map[string]any
 	if decls, mode, forcedName := NormalizedToolsAndChoice(g); len(decls) > 0 {
-		tools = make([]map[string]any, 0, len(decls))
+		tools := make([]map[string]any, 0, len(decls))
 		for _, d := range decls {
 			tl := map[string]any{
 				"type":       "function",
@@ -174,25 +169,12 @@ func BuildResponsesRequest(g gemini.Request, model string, stream bool, maxOutpu
 			}
 			tools = append(tools, tl)
 		}
+		body["tools"] = tools
 		if forcedName != "" {
 			body["tool_choice"] = map[string]any{"type": "function", "name": forcedName}
 		} else {
 			body["tool_choice"] = mode
 		}
-	}
-	hasWebSearch, hasCodeExec := false, false
-	for _, t := range g.Tools {
-		if !hasWebSearch && (len(NonNullRaw(t.GoogleSearch)) > 0 || len(NonNullRaw(t.GoogleSearchRetrieval)) > 0) {
-			tools = append(tools, map[string]any{"type": "web_search_preview"})
-			hasWebSearch = true
-		}
-		if !hasCodeExec && len(NonNullRaw(t.CodeExecution)) > 0 {
-			tools = append(tools, map[string]any{"type": "code_interpreter", "container": map[string]any{"type": "auto"}})
-			hasCodeExec = true
-		}
-	}
-	if len(tools) > 0 {
-		body["tools"] = tools
 	}
 
 	if g.Effort != "" {
@@ -237,7 +219,6 @@ type responsesPayload struct {
 		Name    string `json:"name"`
 		CallID  string `json:"call_id"`
 		Args    string `json:"arguments"`
-		Result  string `json:"result"`
 		Summary []struct {
 			Text string `json:"text"`
 		} `json:"summary"`
@@ -327,12 +308,6 @@ func DecodeResponsesNonStream(body io.Reader, modelVersion string, dropThoughts 
 			}
 		case "function_call":
 			parts = append(parts, gemini.FuncCallPartWithID(item.CallID, item.Name, item.Args))
-		case "image_generation_call":
-			if item.Result != "" {
-				parts = append(parts, gemini.Part{
-					InlineData: &gemini.Blob{MimeType: "image/png", Data: item.Result},
-				})
-			}
 		}
 	}
 	if len(parts) == 0 {
@@ -468,47 +443,6 @@ func PumpResponsesStream(body io.Reader, acc *Accum, emit EmitFunc) error {
 			}
 		case "response.completed", "response.incomplete":
 			if ev.Response != nil {
-				if acc.Text.Len() == 0 && len(acc.ToolOrder) == 0 && len(ev.Response.Output) > 0 {
-					for i, item := range ev.Response.Output {
-						switch item.Type {
-						case "reasoning":
-							if !acc.DropThoughts && acc.Thought.Len() == 0 {
-								for _, s := range item.Summary {
-									if s.Text != "" {
-										acc.Thought.WriteString(s.Text)
-										emit([]gemini.Part{{Text: s.Text, Thought: true}}, "", nil)
-									}
-								}
-							}
-						case "message":
-							for _, c := range item.Content {
-								txt := c.Text
-								if txt == "" {
-									txt = c.Refusal
-								}
-								if txt != "" {
-									acc.Text.WriteString(txt)
-									emit([]gemini.Part{{Text: txt}}, "", nil)
-								}
-							}
-						case "function_call":
-							tc := ensureTool("", i, item.Name, item.CallID)
-							if item.Name != "" {
-								tc.Function.Name = item.Name
-							}
-							if item.CallID != "" {
-								tc.ID = item.CallID
-							}
-							if item.Args != "" {
-								tc.Function.Arguments = item.Args
-							}
-						case "image_generation_call":
-							if item.Result != "" {
-								emit([]gemini.Part{{InlineData: &gemini.Blob{MimeType: "image/png", Data: item.Result}}}, "", nil)
-							}
-						}
-					}
-				}
 				if u := ev.Response.Usage.toGemini(); u != nil {
 					acc.Usage = u
 				}

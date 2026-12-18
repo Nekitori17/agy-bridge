@@ -69,22 +69,22 @@ type Config struct {
 // Load reads the environment into a Config.
 func Load() Config {
 	return Config{
-		Listen:              strings.TrimSpace(envStr("LISTEN", "127.0.0.1:911")),
-		UpstreamBase:        strings.TrimRight(strings.TrimSpace(envStr("UPSTREAM_BASE", "https://api.openai.com/v1")), "/"),
-		UpstreamKey:         strings.TrimSpace(envStr("UPSTREAM_KEY", "")),
-		CloudServerKey:      strings.TrimSpace(envStr("CLOUD_SERVER_KEY", "")),
-		DefaultModel:        strings.TrimSpace(envStr("DEFAULT_MODEL", "")),
+		Listen:              envStr("LISTEN", "127.0.0.1:911"),
+		UpstreamBase:        strings.TrimRight(envStr("UPSTREAM_BASE", "https://api.openai.com/v1"), "/"),
+		UpstreamKey:         envStr("UPSTREAM_KEY", ""),
+		CloudServerKey:      envStr("CLOUD_SERVER_KEY", ""),
+		DefaultModel:        envStr("DEFAULT_MODEL", ""),
 		MaxRequestBytes:     maxRequestBytes(envInt("MAX_REQUEST_MB", 64)),
 		MaxOutputTokens:     envInt("MAX_OUTPUT_TOKENS", 100000),
 		ModelMap:            ParseModelMap(envStr("MODEL_MAP", "")),
 		Debug:               envStr("DEBUG", "") != "",
-		PassthroughBase:     strings.TrimRight(strings.TrimSpace(envStr("CLOUD_CODE_PASSTHROUGH_BASE", "https://cloudcode-pa.googleapis.com")), "/"),
+		PassthroughBase:     strings.TrimRight(envStr("CLOUD_CODE_PASSTHROUGH_BASE", "https://cloudcode-pa.googleapis.com"), "/"),
 		CaptureCatalog:      envStr("CAPTURE_CATALOG", "") != "",
 		CatalogLabels:       envStr("CATALOG_LABELS", "") != "",
 		CatalogSyncUpstream: envBool("CATALOG_SYNC_UPSTREAM", true),
 		CatalogExtra:        envStr("CATALOG_EXTRA", ""),
 		NativeModels:        splitList(envStr("NATIVE_MODELS", "")),
-		UpstreamAPI:         strings.ToLower(strings.TrimSpace(envStr("UPSTREAM_API", "chat"))),
+		UpstreamAPI:         strings.ToLower(envStr("UPSTREAM_API", "chat")),
 		ResponsesModels:     splitList(envStr("RESPONSES_MODELS", "")),
 		CatalogLabelTemplate: func() string {
 			if envStr("CATALOG_LABELS", "") == "" {
@@ -166,22 +166,23 @@ func StripModelSuffixes(modelID string) string {
 
 // ResolveModel maps a Gemini model ID to its configured upstream model.
 func (c Config) ResolveModel(geminiModel string) string {
-	orig := strings.TrimPrefix(strings.TrimSpace(geminiModel), "models/")
+	geminiModel = strings.TrimPrefix(geminiModel, "models/")
 
-	if v, ok := c.ModelMap[orig]; ok {
+	if v, ok := c.ModelMap[geminiModel]; ok {
 		return v
 	}
 
-	stripped := StripModelSuffixes(orig)
+	stripped := StripModelSuffixes(geminiModel)
 	if v, ok := c.ModelMap[stripped]; ok {
 		return v
 	}
+	geminiModel = stripped
 
 	// Longest configured key that prefixes the requested ID wins, so
 	// "gemini-3.8-flash" still covers "gemini-3.8-flash-experimental".
 	bestKey, bestVal := "", ""
 	for k, v := range c.ModelMap {
-		if (strings.HasPrefix(orig, k) || strings.HasPrefix(stripped, k)) && len(k) > len(bestKey) {
+		if strings.HasPrefix(geminiModel, k) && len(k) > len(bestKey) {
 			bestKey, bestVal = k, v
 		}
 	}
@@ -192,7 +193,7 @@ func (c Config) ResolveModel(geminiModel string) string {
 	if c.DefaultModel != "" {
 		return c.DefaultModel
 	}
-	return orig
+	return geminiModel
 }
 
 // ParseModelMap parses "a=x,b=y" into a map.

@@ -2,7 +2,6 @@ package openai
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"strings"
 
@@ -27,27 +26,10 @@ func BuildCompletionsRequest(g gemini.Request, model string, stream bool, maxOut
 			switch {
 			case p.Text != "" && !p.Thought:
 				parts = append(parts, p.Text)
-			case p.InlineData != nil:
-				if _, note := ResolveInlineData(p.InlineData); note != "" {
-					parts = append(parts, note)
-				} else {
-					parts = append(parts, "[attached image]")
-				}
-			case p.FileData != nil:
-				if _, note := ResolveFileData(p.FileData); note != "" {
-					parts = append(parts, note)
-				} else {
-					parts = append(parts, "[attached file]")
-				}
-			case p.ExecutableCode != nil:
-				parts = append(parts, fmt.Sprintf("[executable code (%s):\n%s]", p.ExecutableCode.Language, p.ExecutableCode.Code))
-			case p.CodeExecutionResult != nil:
-				parts = append(parts, fmt.Sprintf("[code execution result (%s):\n%s]", p.CodeExecutionResult.Outcome, p.CodeExecutionResult.Output))
 			case p.FunctionCall != nil:
 				parts = append(parts, "[call "+p.FunctionCall.Name+"("+string(p.FunctionCall.Args)+")]")
 			case p.FunctionResp != nil:
-				respText, _ := ExtractFunctionRespContent(p.FunctionResp, false)
-				parts = append(parts, "[result "+p.FunctionResp.Name+": "+respText+"]")
+				parts = append(parts, "[result "+p.FunctionResp.Name+": "+string(p.FunctionResp.Response)+"]")
 			}
 		}
 		if len(parts) > 0 {
@@ -68,9 +50,6 @@ func BuildCompletionsRequest(g gemini.Request, model string, stream bool, maxOut
 		body["stream_options"] = map[string]any{"include_usage": true}
 	}
 	if gc := g.GenerationConfig; gc != nil {
-		if gc.CandidateCount > 1 {
-			body["n"] = gc.CandidateCount
-		}
 		if n := ClampOutputTokens(gc.MaxOutputTokens, maxOutput); n > 0 {
 			body["max_tokens"] = n
 		}
@@ -79,18 +58,6 @@ func BuildCompletionsRequest(g gemini.Request, model string, stream bool, maxOut
 		}
 		if gc.TopP != nil {
 			body["top_p"] = *gc.TopP
-		}
-		if gc.PresencePenalty != nil {
-			body["presence_penalty"] = *gc.PresencePenalty
-		}
-		if gc.FrequencyPenalty != nil {
-			body["frequency_penalty"] = *gc.FrequencyPenalty
-		}
-		if gc.Seed != nil {
-			body["seed"] = *gc.Seed
-		}
-		if gc.Logprobs != nil {
-			body["logprobs"] = *gc.Logprobs
 		}
 		if len(gc.StopSequences) > 0 {
 			body["stop"] = gc.StopSequences
@@ -104,7 +71,6 @@ func DecodeCompletionsNonStream(body io.Reader, modelVersion string, dropThought
 	var out struct {
 		Error   *SSEErrorPayload `json:"error"`
 		Choices []struct {
-			Index        int    `json:"index"`
 			Text         string `json:"text"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -119,26 +85,15 @@ func DecodeCompletionsNonStream(body io.Reader, modelVersion string, dropThought
 		}
 	}
 
-	gr := gemini.Response{ModelVersion: modelVersion}
-	if len(out.Choices) == 0 {
-		gr.Candidates = []gemini.Candidate{{Index: 0}}
-	} else {
-		gr.Candidates = make([]gemini.Candidate, 0, len(out.Choices))
-		for i, ch := range out.Choices {
-			parts := gemini.AppendTextAndThought(nil, ch.Text, dropThoughts)
-			if len(parts) == 0 {
-				parts = append(parts, gemini.Part{Text: ""})
-			}
-			idx := ch.Index
-			if idx == 0 && i > 0 {
-				idx = i
-			}
-			gr.Candidates = append(gr.Candidates, gemini.Candidate{
-				Index:        idx,
-				Content:      gemini.Content{Role: "model", Parts: parts},
-				FinishReason: gemini.MapFinish(ch.FinishReason),
-			})
+	gr := gemini.Response{ModelVersion: modelVersion, Candidates: []gemini.Candidate{{Index: 0}}}
+	if len(out.Choices) > 0 {
+		ch := out.Choices[0]
+		parts := gemini.AppendTextAndThought(nil, ch.Text, dropThoughts)
+		if len(parts) == 0 {
+			parts = append(parts, gemini.Part{Text: ""})
 		}
+		gr.Candidates[0].Content = gemini.Content{Role: "model", Parts: parts}
+		gr.Candidates[0].FinishReason = gemini.MapFinish(ch.FinishReason)
 	}
 	gr.UsageMetadata = out.Usage.toGemini()
 	return gr, nil

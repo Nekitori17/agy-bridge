@@ -21,7 +21,7 @@ const maxCallIDLen = 40
 type CallTracker struct {
 	seq        int
 	usedIDs    map[string]bool
-	idAlias    map[string][]string
+	idAlias    map[string]string
 	openOrder  []string
 	openNames  map[string]string
 	openByName map[string][]string
@@ -31,7 +31,7 @@ type CallTracker struct {
 func NewCallTracker() *CallTracker {
 	return &CallTracker{
 		usedIDs:    map[string]bool{},
-		idAlias:    map[string][]string{},
+		idAlias:    map[string]string{},
 		openNames:  map[string]string{},
 		openByName: map[string][]string{},
 	}
@@ -60,7 +60,9 @@ func (t *CallTracker) Next(explicitID, name string) string {
 			}
 		}
 		if orig != "" {
-			t.idAlias[orig] = append(t.idAlias[orig], id)
+			if _, exists := t.idAlias[orig]; !exists {
+				t.idAlias[orig] = id
+			}
 		}
 	}
 	t.usedIDs[id] = true
@@ -104,25 +106,16 @@ func (t *CallTracker) removeOpen(id string) {
 
 func (t *CallTracker) Consume(explicitID, name string) (string, bool) {
 	if rawID := strings.TrimSpace(explicitID); rawID != "" {
+		if alias, ok := t.idAlias[rawID]; ok {
+			if _, open := t.openNames[alias]; open {
+				delete(t.idAlias, rawID)
+				t.removeOpen(alias)
+				return alias, true
+			}
+		}
 		if _, ok := t.openNames[rawID]; ok {
 			t.removeOpen(rawID)
 			return rawID, true
-		}
-		if aliases := t.idAlias[rawID]; len(aliases) > 0 {
-			for len(aliases) > 0 {
-				alias := aliases[0]
-				aliases = aliases[1:]
-				if _, open := t.openNames[alias]; open {
-					if len(aliases) == 0 {
-						delete(t.idAlias, rawID)
-					} else {
-						t.idAlias[rawID] = aliases
-					}
-					t.removeOpen(alias)
-					return alias, true
-				}
-			}
-			delete(t.idAlias, rawID)
 		}
 	}
 	if q := t.openByName[name]; len(q) > 0 {
@@ -334,54 +327,6 @@ func ResolveInlineData(b *gemini.Blob) (imageURL, textNote string) {
 	return "", fmt.Sprintf("[attached %s omitted]", mime)
 }
 
-// ResolveInlineDataPart converts inlineData into an OpenAI multimodal content part or text note.
-func ResolveInlineDataPart(b *gemini.Blob, chatFormat bool) (part map[string]any, textNote string) {
-	if b == nil {
-		return nil, ""
-	}
-	mime := strings.ToLower(strings.TrimSpace(b.MimeType))
-	if mime == "" {
-		mime = "image/png"
-	}
-	if strings.HasPrefix(mime, "image/") {
-		return makeImagePart("data:"+mime+";base64,"+b.Data, chatFormat), ""
-	}
-	if chatFormat {
-		switch mime {
-		case "audio/wav", "audio/x-wav":
-			return map[string]any{
-				"type":        "input_audio",
-				"input_audio": map[string]any{"data": b.Data, "format": "wav"},
-			}, ""
-		case "audio/mp3", "audio/mpeg":
-			return map[string]any{
-				"type":        "input_audio",
-				"input_audio": map[string]any{"data": b.Data, "format": "mp3"},
-			}, ""
-		}
-	}
-	if mime == "application/pdf" {
-		dataURI := "data:application/pdf;base64," + b.Data
-		if chatFormat {
-			return map[string]any{
-				"type": "file",
-				"file": map[string]any{"filename": "attachment.pdf", "file_data": dataURI},
-			}, ""
-		}
-		return map[string]any{
-			"type":      "input_file",
-			"filename":  "attachment.pdf",
-			"file_data": dataURI,
-		}, ""
-	}
-	if strings.HasPrefix(mime, "text/") || mime == "application/json" || mime == "application/xml" {
-		if decoded, err := base64.StdEncoding.DecodeString(b.Data); err == nil && len(decoded) <= 256*1024 {
-			return nil, string(decoded)
-		}
-	}
-	return nil, fmt.Sprintf("[attached %s omitted]", mime)
-}
-
 // ResolveFileData turns fileData into an image URL or text note.
 func ResolveFileData(fd *gemini.FileData) (imageURL, textNote string) {
 	if fd == nil || strings.TrimSpace(fd.FileURI) == "" {
@@ -396,34 +341,6 @@ func ResolveFileData(fd *gemini.FileData) (imageURL, textNote string) {
 		return "", fmt.Sprintf("[attached file %s: %s]", mime, uri)
 	}
 	return "", fmt.Sprintf("[attached file: %s]", uri)
-}
-
-// ResolveFileDataPart converts fileData (including internal openai-file:// markers) into an OpenAI part or note.
-func ResolveFileDataPart(fd *gemini.FileData, chatFormat bool) (part map[string]any, textNote string) {
-	if fd == nil || strings.TrimSpace(fd.FileURI) == "" {
-		return nil, ""
-	}
-	uri := strings.TrimSpace(fd.FileURI)
-	if strings.HasPrefix(uri, "openai-file://") {
-		fileID := strings.TrimPrefix(uri, "openai-file://")
-		if fileID != "" {
-			if chatFormat {
-				return map[string]any{
-					"type": "file",
-					"file": map[string]any{"file_id": fileID},
-				}, ""
-			}
-			return map[string]any{
-				"type":    "input_file",
-				"file_id": fileID,
-			}, ""
-		}
-	}
-	if imgURL, note := ResolveFileData(fd); imgURL != "" {
-		return makeImagePart(imgURL, chatFormat), ""
-	} else {
-		return nil, note
-	}
 }
 
 // ExtractFunctionRespContent extracts text and images from a Gemini FunctionResp.
@@ -499,20 +416,12 @@ func (e *SSEErrorPayload) Err() error {
 // ScanSSEData iterates over non-DONE `data:` lines of an SSE stream.
 func ScanSSEData(body io.Reader, handle func(data string) error) error {
 	scanner := bufio.NewScanner(body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 32*1024*1024)
-	sawData := false
-	var rawHead bytes.Buffer
+	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
-		rawLine := scanner.Text()
-		line := strings.TrimSpace(rawLine)
+		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
-			if !sawData && rawHead.Len() < 64*1024 && line != "" {
-				rawHead.WriteString(rawLine)
-				rawHead.WriteByte('\n')
-			}
 			continue
 		}
-		sawData = true
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
 			break
@@ -521,23 +430,7 @@ func ScanSSEData(body io.Reader, handle func(data string) error) error {
 			return err
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-	if !sawData {
-		trimmed := bytes.TrimSpace(rawHead.Bytes())
-		if len(trimmed) > 0 && trimmed[0] == '{' {
-			var env struct {
-				Error *SSEErrorPayload `json:"error"`
-			}
-			if json.Unmarshal(trimmed, &env) == nil {
-				if err := env.Error.Err(); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
+	return scanner.Err()
 }
 
 // Accum collects streamed OpenAI deltas into final text, thoughts, tool calls, and usage.
@@ -599,15 +492,8 @@ func (a *Accum) AddToolDelta(tc ChatToolCall) {
 		cur.ID = tc.ID
 		a.byCallID[tc.ID] = idx
 	}
-	if tc.Function.Name != "" {
-		switch {
-		case cur.Function.Name == "":
-			cur.Function.Name = tc.Function.Name
-		case strings.HasPrefix(tc.Function.Name, cur.Function.Name):
-			cur.Function.Name = tc.Function.Name
-		case tc.Function.Name != cur.Function.Name:
-			cur.Function.Name += tc.Function.Name
-		}
+	if tc.Function.Name != "" && tc.Function.Name != cur.Function.Name {
+		cur.Function.Name += tc.Function.Name
 	}
 	cur.Function.Arguments += tc.Function.Arguments
 }
@@ -649,25 +535,11 @@ func StripUnsupportedParams(payload, errBody []byte) (next []byte, changed bool,
 		}
 		if rawR, has := body["reasoning"]; has {
 			var r map[string]string
-			if json.Unmarshal(rawR, &r) == nil {
-				switch r["effort"] {
-				case "xhigh":
-					r["effort"] = "high"
-					if b, err := json.Marshal(r); err == nil {
-						body["reasoning"] = b
-						notes = append(notes, "reasoning.effort->high")
-						changed = true
-					}
-				case "minimal":
-					r["effort"] = "low"
-					if b, err := json.Marshal(r); err == nil {
-						body["reasoning"] = b
-						notes = append(notes, "reasoning.effort->low")
-						changed = true
-					}
-				default:
-					delete(body, "reasoning")
-					notes = append(notes, "reasoning")
+			if json.Unmarshal(rawR, &r) == nil && r["effort"] == "xhigh" {
+				r["effort"] = "high"
+				if b, err := json.Marshal(r); err == nil {
+					body["reasoning"] = b
+					notes = append(notes, "reasoning.effort->high")
 					changed = true
 				}
 			} else {
@@ -722,40 +594,26 @@ func StripUnsupportedParams(payload, errBody []byte) (next []byte, changed bool,
 		}
 	}
 
-	if mentionsWord(lowerErr, []byte("response_format")) || mentionsWord(lowerErr, []byte("json_schema")) || mentionsWord(lowerErr, []byte("json_object")) || bytes.Contains(lowerErr, []byte("text.format")) {
+	if mentionsWord(lowerErr, []byte("response_format")) || mentionsWord(lowerErr, []byte("json_schema")) {
 		if _, has := body["response_format"]; has {
 			delete(body, "response_format")
 			changed = true
 			notes = append(notes, "response_format")
 		}
-		if _, has := body["text"]; has && (mentionsWord(lowerErr, []byte("json_schema")) || mentionsWord(lowerErr, []byte("json_object")) || bytes.Contains(lowerErr, []byte("text.format"))) {
+		if _, has := body["text"]; has && mentionsWord(lowerErr, []byte("json_schema")) {
 			delete(body, "text")
 			changed = true
 			notes = append(notes, "text")
 		}
 	}
 
-	for _, k := range []string{"temperature", "top_p", "parallel_tool_calls", "presence_penalty", "frequency_penalty", "seed", "logprobs", "top_logprobs", "n", "dimensions", "modalities", "audio", "size", "quality"} {
+	for _, k := range []string{"temperature", "top_p", "parallel_tool_calls"} {
 		if mentionsWord(lowerErr, []byte(k)) {
 			if _, has := body[k]; has {
 				delete(body, k)
 				changed = true
 				notes = append(notes, k)
 			}
-		}
-	}
-
-	if mentionsWord(lowerErr, []byte("input_audio")) || mentionsWord(lowerErr, []byte("input_file")) || mentionsWord(lowerErr, []byte("file_data")) || mentionsWord(lowerErr, []byte("file_id")) {
-		if stripMediaContentParts(body) {
-			changed = true
-			notes = append(notes, "media_parts")
-		}
-	}
-
-	if mentionsWord(lowerErr, []byte("web_search_preview")) || mentionsWord(lowerErr, []byte("code_interpreter")) {
-		if stripBuiltinTools(body) {
-			changed = true
-			notes = append(notes, "builtin_tools")
 		}
 	}
 
@@ -810,80 +668,4 @@ func mentionsStopParam(lowerErr []byte) bool {
 		}
 	}
 	return false
-}
-
-func stripMediaContentParts(body map[string]json.RawMessage) bool {
-	modified := false
-	replaceInArrayKey := func(key string) {
-		raw, ok := body[key]
-		if !ok {
-			return
-		}
-		var items []map[string]any
-		if json.Unmarshal(raw, &items) != nil {
-			return
-		}
-		keyModified := false
-		for _, item := range items {
-			parts, ok := item["content"].([]any)
-			if !ok {
-				continue
-			}
-			for i, p := range parts {
-				pm, ok := p.(map[string]any)
-				if !ok {
-					continue
-				}
-				pt, _ := pm["type"].(string)
-				if pt == "input_audio" || pt == "file" || pt == "input_file" {
-					textType := "text"
-					if key == "input" {
-						textType = "input_text"
-					}
-					parts[i] = map[string]any{"type": textType, "text": "[attached media omitted]"}
-					keyModified = true
-				}
-			}
-		}
-		if keyModified {
-			if b, err := json.Marshal(items); err == nil {
-				body[key] = b
-				modified = true
-			}
-		}
-	}
-	replaceInArrayKey("messages")
-	replaceInArrayKey("input")
-	return modified
-}
-
-func stripBuiltinTools(body map[string]json.RawMessage) bool {
-	raw, ok := body["tools"]
-	if !ok {
-		return false
-	}
-	var tools []map[string]any
-	if json.Unmarshal(raw, &tools) != nil {
-		return false
-	}
-	kept := make([]map[string]any, 0, len(tools))
-	removed := false
-	for _, tl := range tools {
-		t, _ := tl["type"].(string)
-		if t == "web_search_preview" || t == "code_interpreter" {
-			removed = true
-			continue
-		}
-		kept = append(kept, tl)
-	}
-	if !removed {
-		return false
-	}
-	if len(kept) == 0 {
-		delete(body, "tools")
-		delete(body, "tool_choice")
-	} else if b, err := json.Marshal(kept); err == nil {
-		body["tools"] = b
-	}
-	return true
 }

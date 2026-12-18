@@ -35,29 +35,17 @@ func (s *Server) selectUpstreamMode(requestedModel, resolvedModel string) (upstr
 	return modeChat, "/chat/completions"
 }
 
-func (s *Server) doUpstream(ctx context.Context, method, key, endpoint, contentType string, payload []byte, stream bool) (*http.Response, error) {
-	var bodyReader io.Reader
-	if len(payload) > 0 {
-		bodyReader = bytes.NewReader(payload)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, s.Cfg.UpstreamBase+endpoint, bodyReader)
+func (s *Server) postUpstream(ctx context.Context, key, endpoint string, payload []byte, stream bool) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.Cfg.UpstreamBase+endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
-	if contentType != "" {
-		req.Header.Set("Content-Type", contentType)
-	}
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
 	}
 	return s.Client.Do(req)
-}
-
-func (s *Server) postUpstream(ctx context.Context, key, endpoint string, payload []byte, stream bool) (*http.Response, error) {
-	return s.doUpstream(ctx, http.MethodPost, key, endpoint, "application/json", payload, stream)
 }
 
 func (s *Server) fetchUpstreamModels(ctx context.Context, key string) ([]gemini.UpstreamModelMeta, error) {
@@ -65,9 +53,15 @@ func (s *Server) fetchUpstreamModels(ctx context.Context, key string) ([]gemini.
 		return nil, nil
 	}
 	cacheKey := s.Cfg.UpstreamBase + "|" + key
-	if cached, ok := s.modelsCache.get(cacheKey); ok {
+	now := time.Now()
+
+	s.modelsCache.mu.Lock()
+	if s.modelsCache.key == cacheKey && now.Before(s.modelsCache.expires) {
+		cached := s.modelsCache.models
+		s.modelsCache.mu.Unlock()
 		return cached, nil
 	}
+	s.modelsCache.mu.Unlock()
 
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -87,7 +81,11 @@ func (s *Server) fetchUpstreamModels(ctx context.Context, key string) ([]gemini.
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
-		s.modelsCache.set(cacheKey, nil, 30*time.Second)
+		s.modelsCache.mu.Lock()
+		s.modelsCache.key = cacheKey
+		s.modelsCache.expires = time.Now().Add(30 * time.Second)
+		s.modelsCache.models = nil
+		s.modelsCache.mu.Unlock()
 		return nil, nil
 	}
 	models, err := openai.DecodeModels(resp.Body)
@@ -95,7 +93,11 @@ func (s *Server) fetchUpstreamModels(ctx context.Context, key string) ([]gemini.
 		return nil, err
 	}
 
-	s.modelsCache.set(cacheKey, models, 30*time.Second)
+	s.modelsCache.mu.Lock()
+	s.modelsCache.key = cacheKey
+	s.modelsCache.expires = time.Now().Add(30 * time.Second)
+	s.modelsCache.models = models
+	s.modelsCache.mu.Unlock()
 	return models, nil
 }
 
@@ -151,13 +153,7 @@ func (s *Server) handleListModels(w http.ResponseWriter, r *http.Request) {
 	for _, ex := range catalog.ParseExtras(s.Cfg.CatalogExtra) {
 		add(ex.ID, nil)
 	}
-	q := r.URL.Query()
-	page, nextToken := paginateSlice(out, q.Get("pageSize"), q.Get("pageToken"), 200)
-	res := map[string]any{"models": page}
-	if nextToken != "" {
-		res["nextPageToken"] = nextToken
-	}
-	writeJSON(w, res)
+	writeJSON(w, map[string]any{"models": out})
 }
 
 func (s *Server) resolveEffectiveModel(ctx context.Context, key, requestedModel string) string {
@@ -165,20 +161,28 @@ func (s *Server) resolveEffectiveModel(ctx context.Context, key, requestedModel 
 	if clean != "" {
 		stripped := config.StripModelSuffixes(clean)
 		if _, explicit := s.Cfg.ModelMap[clean]; !explicit && s.Cfg.CatalogSyncUpstream && s.Cfg.UpstreamBase != "" {
-			if upstream, err := s.fetchUpstreamModels(ctx, key); err == nil {
-				for _, m := range upstream {
-					if m.ID == clean {
-						return clean
-					}
+			s.modelsCache.mu.Lock()
+			needsWarmup := s.modelsCache.expires.IsZero()
+			s.modelsCache.mu.Unlock()
+			if needsWarmup {
+				_, _ = s.fetchUpstreamModels(ctx, key)
+			}
+			s.modelsCache.mu.Lock()
+			for _, m := range s.modelsCache.models {
+				if m.ID == clean {
+					s.modelsCache.mu.Unlock()
+					return clean
 				}
-				if stripped != clean {
-					for _, m := range upstream {
-						if m.ID == stripped {
-							return stripped
-						}
+			}
+			if stripped != clean {
+				for _, m := range s.modelsCache.models {
+					if m.ID == stripped {
+						s.modelsCache.mu.Unlock()
+						return stripped
 					}
 				}
 			}
+			s.modelsCache.mu.Unlock()
 		}
 		if _, explicit := s.Cfg.ModelMap[clean]; !explicit {
 			for _, ex := range catalog.ParseExtras(s.Cfg.CatalogExtra) {
@@ -203,46 +207,12 @@ func (s *Server) handleGetModel(w http.ResponseWriter, r *http.Request, modelPar
 	key := s.anyUpstreamKey(r)
 	resolved := s.resolveEffectiveModel(r.Context(), key, modelPart)
 	var meta *gemini.UpstreamModelMeta
-	upstream, _ := s.fetchUpstreamModels(r.Context(), key)
-	for i := range upstream {
-		if upstream[i].ID == modelPart {
-			m := upstream[i]
-			meta = &m
-			break
-		}
-	}
-	if meta == nil && s.Cfg.UpstreamBase != "" && modelPart != "" {
-		cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		resp, err := s.doUpstream(cctx, http.MethodGet, key, "/models/"+modelPart, "", nil, false)
-		cancel()
-		if err == nil {
-			if resp.StatusCode == http.StatusOK {
-				if m, derr := openai.DecodeSingleModel(resp.Body); derr == nil && m.ID != "" {
-					meta = &m
-				}
-			}
-			resp.Body.Close()
-		}
-	}
-	if meta == nil && resolved != "" && resolved != modelPart {
+	if upstream, err := s.fetchUpstreamModels(r.Context(), key); err == nil {
 		for i := range upstream {
-			if upstream[i].ID == resolved {
+			if upstream[i].ID == resolved || upstream[i].ID == modelPart {
 				m := upstream[i]
 				meta = &m
 				break
-			}
-		}
-		if meta == nil && s.Cfg.UpstreamBase != "" {
-			cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			resp, err := s.doUpstream(cctx, http.MethodGet, key, "/models/"+resolved, "", nil, false)
-			cancel()
-			if err == nil {
-				if resp.StatusCode == http.StatusOK {
-					if m, derr := openai.DecodeSingleModel(resp.Body); derr == nil && m.ID != "" {
-						meta = &m
-					}
-				}
-				resp.Body.Close()
 			}
 		}
 	}
@@ -285,94 +255,38 @@ func (s *Server) handleEmbed(w http.ResponseWriter, r *http.Request, key, modelP
 	if targetModel == "" && reqs[0].Model != "" {
 		targetModel = strings.TrimPrefix(reqs[0].Model, "models/")
 	}
+	resolved := s.resolveEffectiveModel(r.Context(), key, targetModel)
 
-	resolvedModels := make([]string, len(reqs))
-	homogeneous := true
-	firstModel := s.resolveEffectiveModel(r.Context(), key, targetModel)
-	firstDims := reqs[0].OutputDimensionality
-	for i := range reqs {
-		rm := firstModel
-		if reqs[i].Model != "" {
-			rm = s.resolveEffectiveModel(r.Context(), key, strings.TrimPrefix(reqs[i].Model, "models/"))
-		}
-		resolvedModels[i] = rm
-		if rm != firstModel || reqs[i].OutputDimensionality != firstDims {
-			homogeneous = false
-		}
-	}
-
-	if !batch || homogeneous {
-		out, status, errMsg := s.callEmbeddings(r.Context(), key, reqs, firstModel, batch)
-		if status != 0 {
-			writeError(w, status, errMsg, gemini.HTTPStatusToGoogleStatus(status))
-			return
-		}
-		writeJSON(w, out)
+	payload, err := openai.BuildEmbeddingRequest(reqs, resolved)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "translate: "+err.Error(), "INVALID_ARGUMENT")
 		return
 	}
 
-	all := make([]gemini.ContentEmbedding, 0, len(reqs))
-	for i := range reqs {
-		out, status, errMsg := s.callEmbeddings(r.Context(), key, []gemini.EmbedContentRequest{reqs[i]}, resolvedModels[i], false)
-		if status != 0 {
-			writeError(w, status, errMsg, gemini.HTTPStatusToGoogleStatus(status))
-			return
-		}
-		if m, ok := out.(map[string]any); ok {
-			if emb, ok := m["embedding"].(gemini.ContentEmbedding); ok {
-				all = append(all, emb)
-			}
-		}
-	}
-	writeJSON(w, map[string]any{"embeddings": all})
-}
-
-func (s *Server) callEmbeddings(ctx context.Context, key string, reqs []gemini.EmbedContentRequest, resolved string, batch bool) (any, int, string) {
-	payload, err := openai.BuildEmbeddingRequest(reqs, resolved)
+	resp, err := s.postUpstream(r.Context(), key, "/embeddings", payload, false)
 	if err != nil {
-		return nil, http.StatusBadRequest, "translate: " + err.Error()
+		writeError(w, http.StatusBadGateway, "upstream: "+err.Error(), "UNAVAILABLE")
+		return
 	}
-
-	resp, err := s.postUpstream(ctx, key, "/embeddings", payload, false)
-	if err != nil {
-		return nil, http.StatusBadGateway, "upstream: " + err.Error()
-	}
-	defer func() {
-		if resp != nil && resp.Body != nil {
-			resp.Body.Close()
-		}
-	}()
-
-	currentPayload := payload
-	for attempt := 0; attempt < 3 && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity); attempt++ {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		nextPayload, changed, _ := openai.StripUnsupportedParams(currentPayload, b)
-		resp.Body.Close()
-		resp = nil
-		if !changed {
-			return nil, respCodeOr(http.StatusBadRequest), string(b)
-		}
-		retry, rerr := s.postUpstream(ctx, key, "/embeddings", nextPayload, false)
-		if rerr != nil {
-			return nil, http.StatusBadGateway, "upstream: " + rerr.Error()
-		}
-		resp = retry
-		currentPayload = nextPayload
-	}
+	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
-		return nil, resp.StatusCode, string(b)
+		status := "INVALID_ARGUMENT"
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			status = "PERMISSION_DENIED"
+		}
+		writeError(w, resp.StatusCode, string(b), status)
+		return
 	}
 
 	out, err := openai.DecodeEmbeddingResponse(resp.Body, batch)
 	if err != nil {
-		return nil, http.StatusBadGateway, "decode upstream: " + err.Error()
+		writeError(w, http.StatusBadGateway, "decode upstream: "+err.Error(), "UNAVAILABLE")
+		return
 	}
-	return out, 0, ""
+	writeJSON(w, out)
 }
-
-func respCodeOr(def int) int { return def }
 
 func (s *Server) serveGeneration(
 	w http.ResponseWriter,
@@ -385,17 +299,7 @@ func (s *Server) serveGeneration(
 	ce *gemini.CloudEnvelope,
 	wrap func(gemini.Response) any,
 ) {
-	if err := s.expandCachedContent(&g); err != nil {
-		writeError(w, http.StatusNotFound, err.Error(), "NOT_FOUND")
-		return
-	}
-	s.resolveRequestFiles(r.Context(), key, &g)
-
 	resolvedModel := s.resolveEffectiveModel(r.Context(), key, requestedModel)
-	if wantsAudioOnly(g.GenerationConfig) {
-		s.serveSpeech(w, r, key, requestedModel, resolvedModel, g, wrap)
-		return
-	}
 	mode, endpoint := s.selectUpstreamMode(requestedModel, resolvedModel)
 
 	var (
@@ -442,14 +346,13 @@ func (s *Server) serveGeneration(
 	}()
 
 	currentPayload := payload
-	for attempt := 0; attempt < 6 && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity); attempt++ {
-		origCode := resp.StatusCode
+	for attempt := 0; attempt < 6 && resp.StatusCode == http.StatusBadRequest; attempt++ {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		nextPayload, changed, note := openai.StripUnsupportedParams(currentPayload, b)
 		resp.Body.Close()
 		resp = nil
 		if !changed {
-			writeError(w, origCode, string(b), gemini.HTTPStatusToGoogleStatus(origCode))
+			writeError(w, http.StatusBadRequest, string(b), "INVALID_ARGUMENT")
 			return
 		}
 		retry, rerr := s.postUpstream(r.Context(), key, endpoint, nextPayload, stream)
@@ -468,10 +371,11 @@ func (s *Server) serveGeneration(
 			dumpDebugResponse(fmt.Appendf(nil, "HTTP %d: %s", resp.StatusCode, b))
 		}
 		logf("%supstream %d: %s", prefix, resp.StatusCode, truncate(string(b), 500))
-		if ra := resp.Header.Get("Retry-After"); ra != "" {
-			w.Header().Set("Retry-After", ra)
+		status := "INVALID_ARGUMENT"
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			status = "PERMISSION_DENIED"
 		}
-		writeError(w, resp.StatusCode, string(b), gemini.HTTPStatusToGoogleStatus(resp.StatusCode))
+		writeError(w, resp.StatusCode, string(b), status)
 		return
 	}
 
@@ -498,32 +402,17 @@ func (s *Server) serveGeneration(
 		return
 	}
 
-	sseMode := ce != nil ||
-		strings.EqualFold(r.URL.Query().Get("alt"), "sse") ||
-		strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
-
 	flusher, _ := w.(http.Flusher)
-	if sseMode {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		if r.ProtoMajor == 1 {
-			w.Header().Set("Connection", "keep-alive")
-		}
-	} else {
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-cache")
-	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
-	if !sseMode {
-		_, _ = w.Write([]byte("["))
-	}
 	if flusher != nil {
 		flusher.Flush()
 	}
 
 	var respBody io.Reader = resp.Body
-	var debugBuf limitedBuffer
-	debugBuf.max = 4 << 20
+	var debugBuf bytes.Buffer
 	if s.Cfg.Debug {
 		dumpDebugResponse(nil)
 		logf("%supstream %d content-type=%q", prefix, resp.StatusCode, resp.Header.Get("Content-Type"))
@@ -533,64 +422,13 @@ func (s *Server) serveGeneration(
 		}()
 	}
 
-	jsonFirst := true
 	writeFrame := func(parts []gemini.Part, finish string, usage *gemini.Usage) {
-		if sseMode {
-			if frame, ok := sseFrame(parts, finish, usage, requestedModel, wrap); ok {
-				_, _ = w.Write(frame)
-				if flusher != nil {
-					flusher.Flush()
-				}
-			}
-			return
-		}
-		if frame, ok := jsonFrame(parts, finish, usage, requestedModel, wrap); ok {
-			if !jsonFirst {
-				_, _ = w.Write([]byte(",\n"))
-			}
-			jsonFirst = false
-			_, _ = w.Write(frame)
+		if frame, ok := sseFrame(parts, finish, usage, requestedModel, wrap); ok {
+			w.Write(frame)
 			if flusher != nil {
 				flusher.Flush()
 			}
 		}
-	}
-
-	// If an upstream ignores stream=true and replies with application/json, decode as non-stream.
-	upstreamCT := strings.ToLower(resp.Header.Get("Content-Type"))
-	if strings.Contains(upstreamCT, "application/json") && !strings.Contains(upstreamCT, "text/event-stream") {
-		var gr gemini.Response
-		switch mode {
-		case modeResponses:
-			gr, err = openai.DecodeResponsesNonStream(respBody, requestedModel, s.Cfg.DropThoughts)
-		case modeCompletions:
-			gr, err = openai.DecodeCompletionsNonStream(respBody, requestedModel, s.Cfg.DropThoughts)
-		default:
-			gr, err = openai.DecodeChatNonStream(respBody, requestedModel, s.Cfg.DropThoughts)
-		}
-		if err != nil {
-			if sseMode {
-				_, _ = w.Write(sseErrorFrame(http.StatusBadGateway, err.Error(), "UNAVAILABLE"))
-			} else {
-				_, _ = w.Write([]byte("]"))
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
-			return
-		}
-		if len(gr.Candidates) > 0 {
-			writeFrame(gr.Candidates[0].Content.Parts, gr.Candidates[0].FinishReason, gr.UsageMetadata)
-		} else {
-			writeFrame(nil, "STOP", gr.UsageMetadata)
-		}
-		if !sseMode {
-			_, _ = w.Write([]byte("]"))
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		return
 	}
 
 	acc := openai.NewAccum()
@@ -616,11 +454,7 @@ func (s *Server) serveGeneration(
 	}
 	if streamErr != nil {
 		logf("%sstream error: %v", prefix, streamErr)
-		if sseMode {
-			_, _ = w.Write(sseErrorFrame(http.StatusBadGateway, streamErr.Error(), "UNAVAILABLE"))
-		} else {
-			_, _ = w.Write([]byte("]"))
-		}
+		w.Write(sseErrorFrame(http.StatusBadGateway, streamErr.Error(), "UNAVAILABLE"))
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -639,12 +473,6 @@ func (s *Server) serveGeneration(
 	}
 
 	writeFrame(acc.ToolParts(), gemini.MapFinish(acc.Finish), acc.Usage)
-	if !sseMode {
-		_, _ = w.Write([]byte("]"))
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
 
 	ttft := int64(-1)
 	if !firstAt.IsZero() {
@@ -657,41 +485,4 @@ func (s *Server) serveGeneration(
 	logf("%s%s model=%s stream %dms ttft=%dms text=%d thoughts=%d tools=%d cached=%d",
 		prefix, requestedModel, resolvedModel, time.Since(start).Milliseconds(), ttft,
 		acc.Text.Len(), acc.Thought.Len(), len(acc.ToolOrder), cached)
-}
-
-type limitedBuffer struct {
-	buf bytes.Buffer
-	max int
-}
-
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	if l.max > 0 && l.buf.Len() < l.max {
-		remain := l.max - l.buf.Len()
-		if len(p) > remain {
-			_, _ = l.buf.Write(p[:remain])
-		} else {
-			_, _ = l.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-func (l *limitedBuffer) Bytes() []byte {
-	return l.buf.Bytes()
-}
-
-func wantsAudioOnly(gc *gemini.GenerationConfig) bool {
-	if gc == nil || len(gc.ResponseModalities) == 0 {
-		return false
-	}
-	hasAudio, hasText := false, false
-	for _, m := range gc.ResponseModalities {
-		switch strings.ToUpper(strings.TrimSpace(m)) {
-		case "AUDIO":
-			hasAudio = true
-		case "TEXT":
-			hasText = true
-		}
-	}
-	return hasAudio && !hasText
 }

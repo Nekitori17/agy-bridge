@@ -12,31 +12,12 @@ import (
 // DecodeModels parses an OpenAI GET /models payload.
 func DecodeModels(body io.Reader) ([]gemini.UpstreamModelMeta, error) {
 	var out struct {
-		Error *SSEErrorPayload           `json:"error"`
-		Data  []gemini.UpstreamModelMeta `json:"data"`
+		Data []gemini.UpstreamModelMeta `json:"data"`
 	}
 	if err := json.NewDecoder(body).Decode(&out); err != nil {
-		return nil, err
-	}
-	if err := out.Error.Err(); err != nil && len(out.Data) == 0 {
 		return nil, err
 	}
 	return out.Data, nil
-}
-
-// DecodeSingleModel parses an OpenAI GET /models/{model} payload.
-func DecodeSingleModel(body io.Reader) (gemini.UpstreamModelMeta, error) {
-	var out struct {
-		Error *SSEErrorPayload `json:"error"`
-		gemini.UpstreamModelMeta
-	}
-	if err := json.NewDecoder(body).Decode(&out); err != nil {
-		return gemini.UpstreamModelMeta{}, err
-	}
-	if err := out.Error.Err(); err != nil && out.ID == "" {
-		return gemini.UpstreamModelMeta{}, err
-	}
-	return out.UpstreamModelMeta, nil
 }
 
 // BuildEmbeddingRequest converts Gemini embedContent requests into OpenAI POST /embeddings.
@@ -45,17 +26,13 @@ func BuildEmbeddingRequest(reqs []gemini.EmbedContentRequest, model string) ([]b
 	dims := 0
 	for _, r := range reqs {
 		var sb strings.Builder
-		if r.Title != "" {
-			sb.WriteString(r.Title)
-		}
 		if r.Content != nil {
 			for _, p := range r.Content.Parts {
 				if p.Text != "" {
-					AppendNote(&sb, p.Text)
-				} else if p.InlineData != nil {
-					if _, note := ResolveInlineData(p.InlineData); note != "" {
-						AppendNote(&sb, note)
+					if sb.Len() > 0 {
+						sb.WriteByte('\n')
 					}
+					sb.WriteString(p.Text)
 				}
 			}
 		}
@@ -80,16 +57,12 @@ func BuildEmbeddingRequest(reqs []gemini.EmbedContentRequest, model string) ([]b
 // DecodeEmbeddingResponse converts OpenAI /embeddings into Gemini embedContent/batchEmbedContents.
 func DecodeEmbeddingResponse(body io.Reader, batch bool) (any, error) {
 	var out struct {
-		Error *SSEErrorPayload `json:"error"`
-		Data  []struct {
+		Data []struct {
 			Index     int       `json:"index"`
 			Embedding []float64 `json:"embedding"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(body).Decode(&out); err != nil {
-		return nil, err
-	}
-	if err := out.Error.Err(); err != nil && len(out.Data) == 0 {
 		return nil, err
 	}
 	sort.Slice(out.Data, func(i, j int) bool {

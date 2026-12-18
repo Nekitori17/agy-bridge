@@ -76,7 +76,7 @@ func BuildChatRequest(g gemini.Request, model string, stream bool, maxOutput int
 		var toolMsgs []ChatMessage
 		var orphanNotes []string
 		var text strings.Builder
-		var mediaParts []map[string]any
+		var images []map[string]any
 
 		for _, p := range c.Parts {
 			switch {
@@ -95,25 +95,21 @@ func BuildChatRequest(g gemini.Request, model string, stream bool, maxOutput int
 					if isModel {
 						pendingToolImages = append(pendingToolImages, respImages...)
 					} else {
-						mediaParts = append(mediaParts, respImages...)
+						images = append(images, respImages...)
 					}
 				}
 			case p.InlineData != nil:
-				if part, note := ResolveInlineDataPart(p.InlineData, true); part != nil {
-					mediaParts = append(mediaParts, part)
+				if imgURL, note := ResolveInlineData(p.InlineData); imgURL != "" {
+					images = append(images, makeImagePart(imgURL, true))
 				} else {
 					AppendNote(&text, note)
 				}
 			case p.FileData != nil:
-				if part, note := ResolveFileDataPart(p.FileData, true); part != nil {
-					mediaParts = append(mediaParts, part)
+				if imgURL, note := ResolveFileData(p.FileData); imgURL != "" {
+					images = append(images, makeImagePart(imgURL, true))
 				} else {
 					AppendNote(&text, note)
 				}
-			case p.ExecutableCode != nil:
-				AppendNote(&text, fmt.Sprintf("[executable code (%s):\n%s]", p.ExecutableCode.Language, p.ExecutableCode.Code))
-			case p.CodeExecutionResult != nil:
-				AppendNote(&text, fmt.Sprintf("[code execution result (%s):\n%s]", p.CodeExecutionResult.Outcome, p.CodeExecutionResult.Output))
 			case p.Text != "" && !p.Thought:
 				text.WriteString(p.Text)
 			}
@@ -124,8 +120,8 @@ func BuildChatRequest(g gemini.Request, model string, stream bool, maxOutput int
 		}
 
 		if isModel {
-			if len(mediaParts) > 0 {
-				AppendNote(&text, fmt.Sprintf("[%d attached media item(s) omitted]", len(mediaParts)))
+			if len(images) > 0 {
+				AppendNote(&text, fmt.Sprintf("[%d attached image(s) omitted]", len(images)))
 			}
 			if len(orphanNotes) > 0 {
 				flushMissingTools()
@@ -151,14 +147,14 @@ func BuildChatRequest(g gemini.Request, model string, stream bool, maxOutput int
 			for _, note := range orphanNotes {
 				AppendNote(&text, note)
 			}
-			if text.Len() > 0 || len(mediaParts) > 0 {
+			if text.Len() > 0 || len(images) > 0 {
 				flushMissingTools()
-				if len(mediaParts) > 0 {
+				if len(images) > 0 {
 					var parts []map[string]any
 					if text.Len() > 0 {
 						parts = append(parts, map[string]any{"type": "text", "text": text.String()})
 					}
-					parts = append(parts, mediaParts...)
+					parts = append(parts, images...)
 					msgs = append(msgs, ChatMessage{Role: "user", Content: parts})
 				} else {
 					msgs = append(msgs, ChatMessage{Role: "user", Content: text.String()})
@@ -207,9 +203,6 @@ func BuildChatRequest(g gemini.Request, model string, stream bool, maxOutput int
 	}
 
 	if gc := g.GenerationConfig; gc != nil {
-		if gc.CandidateCount > 1 {
-			body["n"] = gc.CandidateCount
-		}
 		if n := ClampOutputTokens(gc.MaxOutputTokens, maxOutput); n > 0 {
 			body["max_tokens"] = n
 		}
@@ -219,46 +212,8 @@ func BuildChatRequest(g gemini.Request, model string, stream bool, maxOutput int
 		if gc.TopP != nil {
 			body["top_p"] = *gc.TopP
 		}
-		if gc.PresencePenalty != nil {
-			body["presence_penalty"] = *gc.PresencePenalty
-		}
-		if gc.FrequencyPenalty != nil {
-			body["frequency_penalty"] = *gc.FrequencyPenalty
-		}
-		if gc.Seed != nil {
-			body["seed"] = *gc.Seed
-		}
-		if gc.ResponseLogprobs {
-			body["logprobs"] = true
-			if gc.Logprobs != nil {
-				body["top_logprobs"] = *gc.Logprobs
-			}
-		}
 		if len(gc.StopSequences) > 0 {
 			body["stop"] = gc.StopSequences
-		}
-		if len(gc.ResponseModalities) > 0 {
-			var mods []string
-			wantAudio := false
-			for _, m := range gc.ResponseModalities {
-				switch strings.ToUpper(strings.TrimSpace(m)) {
-				case "TEXT":
-					mods = append(mods, "text")
-				case "AUDIO":
-					mods = append(mods, "audio")
-					wantAudio = true
-				}
-			}
-			if len(mods) > 0 {
-				body["modalities"] = mods
-			}
-			if wantAudio {
-				voice := "alloy"
-				if gc.SpeechConfig != nil && gc.SpeechConfig.VoiceConfig != nil && gc.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig != nil && gc.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName != "" {
-					voice = gc.SpeechConfig.VoiceConfig.PrebuiltVoiceConfig.VoiceName
-				}
-				body["audio"] = map[string]any{"voice": voice, "format": "wav"}
-			}
 		}
 		if schema, wantJSON := ResolveResponseFormat(gc); wantJSON {
 			if len(schema) > 0 {
@@ -323,25 +278,17 @@ func (u *chatUsage) toGemini() *gemini.Usage {
 	return BuildUsage(u.PromptTokens, u.CompletionTokens, u.TotalTokens, u.PromptTokensDetails.CachedTokens, u.CompletionTokensDetails.ReasoningTokens)
 }
 
-type chatAudio struct {
-	Data       string `json:"data"`
-	Transcript string `json:"transcript"`
-}
-
 // DecodeChatNonStream converts a non-streaming /chat/completions response to Gemini format.
 func DecodeChatNonStream(body io.Reader, modelVersion string, dropThoughts bool) (gemini.Response, error) {
 	var out struct {
 		Error   *SSEErrorPayload `json:"error"`
 		Choices []struct {
-			Index   int `json:"index"`
 			Message struct {
 				Content          json.RawMessage `json:"content"`
-				Refusal          string          `json:"refusal"`
 				ReasoningContent string          `json:"reasoning_content"`
 				Reasoning        string          `json:"reasoning"`
 				ReasoningDetails []reasoningPart `json:"reasoning_details"`
 				ToolCalls        []ChatToolCall  `json:"tool_calls"`
-				Audio            *chatAudio      `json:"audio"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -356,54 +303,29 @@ func DecodeChatNonStream(body io.Reader, modelVersion string, dropThoughts bool)
 		}
 	}
 
-	gr := gemini.Response{ModelVersion: modelVersion}
-	if len(out.Choices) == 0 {
-		gr.Candidates = []gemini.Candidate{{Index: 0}}
-	} else {
-		gr.Candidates = make([]gemini.Candidate, 0, len(out.Choices))
-		for i, ch := range out.Choices {
-			var parts []gemini.Part
-			reasoning := ch.Message.ReasoningContent
-			if reasoning == "" {
-				reasoning = ch.Message.Reasoning
-			}
-			if reasoning == "" {
-				reasoning = extractReasoningDetails(ch.Message.ReasoningDetails)
-			}
-			if reasoning != "" && !dropThoughts {
-				parts = append(parts, gemini.Part{Text: reasoning, Thought: true})
-			}
-			txt := extractChatMessageContent(ch.Message.Content)
-			if txt == "" && ch.Message.Refusal != "" {
-				txt = ch.Message.Refusal
-			}
-			parts = gemini.AppendTextAndThought(parts, txt, dropThoughts)
-			if ch.Message.Audio != nil {
-				if ch.Message.Audio.Data != "" {
-					parts = append(parts, gemini.Part{
-						InlineData: &gemini.Blob{MimeType: "audio/wav", Data: ch.Message.Audio.Data},
-					})
-				}
-				if ch.Message.Audio.Transcript != "" && txt == "" {
-					parts = append(parts, gemini.Part{Text: ch.Message.Audio.Transcript})
-				}
-			}
-			for _, tc := range ch.Message.ToolCalls {
-				parts = append(parts, gemini.FuncCallPartWithID(tc.ID, tc.Function.Name, tc.Function.Arguments))
-			}
-			if len(parts) == 0 {
-				parts = append(parts, gemini.Part{Text: ""})
-			}
-			idx := ch.Index
-			if idx == 0 && i > 0 {
-				idx = i
-			}
-			gr.Candidates = append(gr.Candidates, gemini.Candidate{
-				Index:        idx,
-				Content:      gemini.Content{Role: "model", Parts: parts},
-				FinishReason: gemini.MapFinish(ch.FinishReason),
-			})
+	gr := gemini.Response{ModelVersion: modelVersion, Candidates: []gemini.Candidate{{Index: 0}}}
+	if len(out.Choices) > 0 {
+		ch := out.Choices[0]
+		var parts []gemini.Part
+		reasoning := ch.Message.ReasoningContent
+		if reasoning == "" {
+			reasoning = ch.Message.Reasoning
 		}
+		if reasoning == "" {
+			reasoning = extractReasoningDetails(ch.Message.ReasoningDetails)
+		}
+		if reasoning != "" && !dropThoughts {
+			parts = append(parts, gemini.Part{Text: reasoning, Thought: true})
+		}
+		parts = gemini.AppendTextAndThought(parts, extractChatMessageContent(ch.Message.Content), dropThoughts)
+		for _, tc := range ch.Message.ToolCalls {
+			parts = append(parts, gemini.FuncCallPartWithID(tc.ID, tc.Function.Name, tc.Function.Arguments))
+		}
+		if len(parts) == 0 {
+			parts = append(parts, gemini.Part{Text: ""})
+		}
+		gr.Candidates[0].Content = gemini.Content{Role: "model", Parts: parts}
+		gr.Candidates[0].FinishReason = gemini.MapFinish(ch.FinishReason)
 	}
 	gr.UsageMetadata = out.Usage.toGemini()
 	return gr, nil
@@ -438,13 +360,11 @@ func PumpChatStream(body io.Reader, acc *Accum, emit EmitFunc) error {
 			Error   *SSEErrorPayload `json:"error"`
 			Choices []struct {
 				Delta struct {
-					Content          json.RawMessage `json:"content"`
-					Refusal          string          `json:"refusal"`
+					Content          string          `json:"content"`
 					ReasoningContent string          `json:"reasoning_content"`
 					Reasoning        string          `json:"reasoning"`
 					ReasoningDetails []reasoningPart `json:"reasoning_details"`
 					ToolCalls        []ChatToolCall  `json:"tool_calls"`
-					Audio            *chatAudio      `json:"audio"`
 				} `json:"delta"`
 				FinishReason string `json:"finish_reason"`
 			} `json:"choices"`
@@ -466,22 +386,9 @@ func PumpChatStream(body io.Reader, acc *Accum, emit EmitFunc) error {
 					emit([]gemini.Part{{Text: t, Thought: true}}, "", nil)
 				}
 			}
-			txt := extractChatMessageContent(ch.Delta.Content)
-			if txt == "" && ch.Delta.Refusal != "" {
-				txt = ch.Delta.Refusal
-			}
-			if txt != "" {
-				acc.Text.WriteString(txt)
-				emit([]gemini.Part{{Text: txt}}, "", nil)
-			}
-			if ch.Delta.Audio != nil {
-				if ch.Delta.Audio.Transcript != "" {
-					acc.Text.WriteString(ch.Delta.Audio.Transcript)
-					emit([]gemini.Part{{Text: ch.Delta.Audio.Transcript}}, "", nil)
-				}
-				if ch.Delta.Audio.Data != "" {
-					emit([]gemini.Part{{InlineData: &gemini.Blob{MimeType: "audio/pcm", Data: ch.Delta.Audio.Data}}}, "", nil)
-				}
+			if ch.Delta.Content != "" {
+				acc.Text.WriteString(ch.Delta.Content)
+				emit([]gemini.Part{{Text: ch.Delta.Content}}, "", nil)
 			}
 			for _, tc := range ch.Delta.ToolCalls {
 				acc.AddToolDelta(tc)
